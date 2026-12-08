@@ -192,8 +192,12 @@ static esp_err_t ShipWsHandler(httpd_req_t* req) {
       return ESP_FAIL;
     }
 
-    /* Let ShipNode accept/reject the connection and create the WebSocket */
-    int cb_ret = srv->conn_establish_cb(peer_ski, creator, srv->conn_establish_ctx);
+    /* Let ShipNode accept/reject the connection and create the WebSocket.
+     * Like the libwebsockets backend, this backend reports only
+     * kWebsocketServerEventEstablished (the SKI is extracted after the TLS
+     * handshake, so no earlier HandshakeStarted event is available). */
+    int cb_ret = srv->conn_establish_cb(
+        kWebsocketServerEventEstablished, peer_ski, creator, srv->conn_establish_ctx);
 
     if (cb_ret == 0) {
       /* Store the created WebsocketObject* as session context so subsequent
