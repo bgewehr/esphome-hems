@@ -55,7 +55,7 @@ Quellen:
 | Heartbeat allein hebt Failsafe nicht unmittelbar auf | LPC-916 und LPC-919/920; TS S. 13 | Heartbeat aktualisiert nur die Kommunikationshistorie. Ein zulaessiges Limit-Schreiben beendet den Failsafe-Zustand. |
 | Ein aktives Limit von 0 W ist nicht die Deaktivierung des Limits | LPC-011; TS Ressourcentabelle S. 44-45 | CS behaelt `isLimitActive` getrennt vom Leistungswert. EG-API-Luecke siehe unten. |
 | Ablauf einer befristeten Begrenzung wechselt von limited nach unlimited-controlled | LPC-908; TS S. 12 | C-Listener reicht die Dauer an den Zustand weiter. Laufzeitpruefung hebt die physisch angewandte Begrenzung bei Ablauf auf. |
-| Beim Ueberschreiben eines befristeten Limits mit einem unbefristeten Schreiben muss die alte `endTime` explizit geloescht werden | TS Abschnitt 3.4.1.4, S. 65-66 | EG setzt `LoadLimit.delete_duration=true`; vorhandene OpenEEBus-Serialisierung erzeugt den passenden Delete-Filter. |
+| Beim Ueberschreiben eines befristeten Limits mit einem unbefristeten Schreiben muss die alte `endTime` explizit geloescht werden | TS Abschnitt 3.4.1.4, S. 65-66 | EG setzt `LoadLimit.delete_duration=true`, wenn der gecachte Zustand eine Dauer enthaelt oder unbekannt ist. Bestaetigt der Zustand eine fehlende Dauer, entfaellt der unnoetige Delete-Filter. |
 | Abgewiesene Limits: result/NACK mit Fehlernummer 7 | LPC-003/1; TS Abschnitt 3.4.1.4, S. 65; IG 2.14 | Vorhandener OpenEEBus-Approver wird verwendet; ungueltige Werte/Fristen/Partner werden vor Commit abgelehnt. |
 | Failsafe-Leistung muss vorkonfiguriert und beschreibbar sein | LPC-021/1; TS S. 21; IG 2.15, S. 17-18 | Konfigurierter CS-Failsafe wird auch in der SPINE-Ressource initialisiert; `isValueChangeable=true`. |
 | Vorkonfigurierte Failsafe-Dauer und EG-Werte im Bereich 2-24 h | LPC-022/1-3; TS S. 21 | Zwei Stunden Anfangswert, beschreibbar; ungueltige eingehende Bereiche werden abgelehnt. Maximal akzeptierter Wert ist 24 h. |
@@ -80,8 +80,10 @@ gesamten SHIP/SPINE-Nachrichtensequenz oder einer echten Steuerbox.
 - EG `set_limit(0)` bedeutet historisch Freigabe. Fuer ein normiertes
   aktives 0-W-Limit braucht der EG-Pfad eine explizite Aktivkennung und
   eine entsprechende Anpassung der aufrufenden Budgetverteilung.
-- Die bestehende EG-Anhebung auf eine geraetespezifische Mindestleistung
-  ist eine lokale Kompatibilitaetsstrategie, keine allgemeine LPC-Regel.
+- Die pauschale EG-Untergrenze von 4200 W war keine nachgewiesene
+  technische Mindestleistung und ist entfernt. `min_limit_w` ist
+  standardmaessig 0; die Geraetetypauswahl setzt keine Untergrenze.
+  Eine explizit konfigurierte Mindestleistung ist keine allgemeine LPC-Regel.
   Eine Verpflichtungsgrenze darf nicht stillschweigend als eingehalten
   gelten, wenn stattdessen ein hoeherer Wert gesendet wurde.
 - EG-Reconnect muss zuerst den aktuell gueltigen zugeteilten Budgetwert

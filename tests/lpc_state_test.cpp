@@ -1,4 +1,5 @@
 #include "components/eebus_cs/lpc_state.h"
+#include "components/eebus_eg/lpc_limit.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -13,6 +14,22 @@ static void require(bool condition, const char *message) {
 }
 
 int main() {
+  using esphome::eebus_eg::lpc_limit_matches;
+  require(lpc_limit_matches(0, 0, true, true), "explicit active zero limit can be confirmed");
+  require(!lpc_limit_matches(0, 99999, false, true), "clear cannot confirm an active zero allocation");
+  require(!lpc_limit_matches(0, 1, true, true), "one watt cannot confirm zero allocation");
+  require(lpc_limit_matches(0, 99999, false), "inactive readback confirms clear regardless of placeholder power");
+  require(lpc_limit_matches(0, NAN, false), "inactive state does not depend on a power value");
+  require(!lpc_limit_matches(0, 4200, true), "active limit cannot acknowledge a clear");
+  require(lpc_limit_matches(4200, 4200, true), "matching active readback confirms requested limit");
+  require(lpc_limit_matches(3360, 3360, true), "an EMS share below 4200 W can be confirmed unchanged");
+  require(!lpc_limit_matches(3360, 4200, true), "a raised device limit cannot confirm a smaller allocated share");
+  require(lpc_limit_matches(4200.9f, 4200, true), "confirmation matches the integer watts sent on the wire");
+  require(!lpc_limit_matches(4200, 6000, true), "old active limit cannot cancel the current retry");
+  require(!lpc_limit_matches(4200, 4200, false), "inactive state cannot acknowledge an active request");
+  require(!lpc_limit_matches(4200, NAN, true), "invalid active readback cannot acknowledge a write");
+  require(!lpc_limit_matches(-1, 0, false), "no pending write cannot be confirmed");
+  require(!lpc_limit_matches(NAN, 4200, true), "invalid pending value cannot be confirmed");
   require(!LpcState::valid_failsafe_duration(7199999), "failsafe duration below 2 hours rejected");
   require(LpcState::valid_failsafe_duration(7200000), "2 hour failsafe duration accepted");
   require(LpcState::valid_failsafe_duration(86400000), "24 hour failsafe duration accepted");

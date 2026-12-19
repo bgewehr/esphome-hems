@@ -39,6 +39,7 @@ extern "C" {
 #include "src/spine/device/device_local.h"
 #include "src/spine/api/device_remote_interface.h"
 #include "src/spine/api/entity_remote_interface.h"
+#include "src/spine/api/message.h"
 #include "src/spine/entity/entity_local.h"
 #include "src/spine/model/entity_types.h"
 #include "src/spine/model/model.h"
@@ -549,15 +550,74 @@ void EebusEgComponent::loop() {
     pairing_advert_at_ms_ = now + 5000;
   }
 
-  /* Failsafe setup retry: DeviceConfiguration key descriptions arrive after on_entity_connect,
-   * so the first attempt in on_entity_connect fails. Retry every 5 s until it succeeds. */
+  if (connected_ && have_remote_entity_ && failsafe_read_ready_.load() == 3) {
+    failsafe_read_ready_ = 0;
+    ScaledValue observed_power{};
+    DurationType observed_duration{};
+    const EebusError power_err = EgLpcGetFailsafeConsumptionActivePowerLimit(
+        eg_lpc_, &remote_entity_addr_, &observed_power);
+    const EebusError duration_err = EgLpcGetFailsafeDurationMinimum(
+        eg_lpc_, &remote_entity_addr_, &observed_duration);
+    if (power_err == kEebusErrorOk && duration_err == kEebusErrorOk) {
+      const double observed_watts = static_cast<double>(observed_power.value) *
+                                    pow(10.0, observed_power.scale);
+      const int64_t observed_seconds = EebusDurationToSeconds(&observed_duration);
+      failsafe_set_ = std::isfinite(observed_watts) &&
+          std::abs(observed_watts - std::trunc(failsafe_limit_w_)) < 0.5 &&
+          observed_seconds == failsafe_duration_s_;
+      if (failsafe_set_) {
+        ESP_LOGI(TAG, "%s failsafe verified: %.0f W / %lld s", instance_name(),
+                 observed_watts, (long long)observed_seconds);
+      } else {
+        ESP_LOGW(TAG, "%s failsafe not applied: requested %.0f W / %u s, remote %.0f W / %lld s",
+                 instance_name(), failsafe_limit_w_, failsafe_duration_s_,
+                 observed_watts, (long long)observed_seconds);
+      }
+    }
+  }
+
+  if (connected_ && have_remote_entity_ && failsafe_read_requested_.exchange(false)) {
+    failsafe_read_ready_ = 0;
+    const EebusError power_err = EgLpcReadFailsafeConsumptionActivePowerLimit(
+        eg_lpc_, &remote_entity_addr_,
+        [](const ReplyMessage* reply, const FeatureAddressType*, EebusError result, void* context) {
+          if (reply && result == kEebusErrorOk)
+            static_cast<EebusEgComponent*>(context)->failsafe_read_ready_.fetch_or(1);
+        }, this);
+    const EebusError duration_err = EgLpcReadFailsafeDurationMinimum(
+        eg_lpc_, &remote_entity_addr_,
+        [](const ReplyMessage* reply, const FeatureAddressType*, EebusError result, void* context) {
+          if (reply && result == kEebusErrorOk)
+            static_cast<EebusEgComponent*>(context)->failsafe_read_ready_.fetch_or(2);
+        }, this);
+    if (power_err != kEebusErrorOk || duration_err != kEebusErrorOk)
+      ESP_LOGW(TAG, "%s failsafe verification read failed: power=%d duration=%d",
+               instance_name(), (int)power_err, (int)duration_err);
+  }
+
+  /* DeviceConfiguration keys arrive asynchronously; retry until remote values are confirmed. */
   if (connected_ && have_remote_entity_ && !remote_ski_.empty() && !failsafe_set_ &&
       (int32_t)(now - failsafe_retry_ms_) >= 0) {
+    failsafe_retry_ms_ = now + 5000;
+    const auto result_callback = [](const ResultMessage* reply, const FeatureAddressType*,
+                                    EebusError result, void* context) {
+      auto* self = static_cast<EebusEgComponent*>(context);
+      self->failsafe_read_requested_ = true;
+      if (result != kEebusErrorOk || !reply || !reply->result_data || !reply->result_data->error_number) {
+        ESP_LOGW(TAG, "%s failsafe write result unconfirmed: %d", self->instance_name(), (int)result);
+        return;
+      }
+      const auto error_number = *reply->result_data->error_number;
+      if (error_number != kErrorNumberTypeNoError)
+        ESP_LOGE(TAG, "%s failsafe write rejected: SPINE error %u (%s)", self->instance_name(),
+                 (unsigned)error_number,
+                 reply->result_data->description ? reply->result_data->description : "no description");
+    };
     ScaledValue fs_limit;
     fs_limit.value = (int64_t)failsafe_limit_w_;
     fs_limit.scale = 0;
     EebusError err_limit = EgLpcSetFailsafeConsumptionActivePowerLimit(
-      eg_lpc_, &remote_entity_addr_, &fs_limit, NULL, NULL);
+      eg_lpc_, &remote_entity_addr_, &fs_limit, result_callback, this);
 
     /* EebusDurationCompare() is field-by-field (not normalized) —
      * {.seconds=7200} compares as hours=0 < hours=2 and fails the 2h..24h range check.
@@ -568,11 +628,11 @@ void EebusEgComponent::loop() {
     fs_duration.minutes = (int32_t)((failsafe_duration_s_ % 3600u) / 60u);
     fs_duration.seconds = (int32_t)(failsafe_duration_s_ % 60u);
     EebusError err_dur = EgLpcSetFailsafeDurationMinimum(
-      eg_lpc_, &remote_entity_addr_, &fs_duration, NULL, NULL);
+      eg_lpc_, &remote_entity_addr_, &fs_duration, result_callback, this);
 
     if (err_limit == kEebusErrorOk && err_dur == kEebusErrorOk) {
-      ESP_LOGI(TAG, "%s failsafe configured: %.0f W / %u s", instance_name_.c_str(), failsafe_limit_w_, failsafe_duration_s_);
-      failsafe_set_ = true;
+      ESP_LOGD(TAG, "%s failsafe sent: %.0f W / %u s; awaiting remote verification",
+               instance_name(), failsafe_limit_w_, failsafe_duration_s_);
     } else {
       ESP_LOGD(TAG, "%s failsafe not ready: limit_err=%d dur_err=%d — DeviceConfig keys pending, retry in 5s",
                instance_name_.c_str(), (int)err_limit, (int)err_dur);
@@ -608,11 +668,19 @@ void EebusEgComponent::loop() {
     }
   }
 
+  if (limit_readback_ready_.exchange(false) && connected_ && have_remote_entity_ && eg_lpc_) {
+    LoadLimit observed{};
+    if (EgLpcGetActiveConsumptionPowerLimit(eg_lpc_, &remote_entity_addr_, &observed) == kEebusErrorOk) {
+      const float watts = static_cast<float>(observed.value.value) * powf(10.0f, observed.value.scale);
+      on_power_limit_ack(watts, observed.is_active);
+    }
+  }
+
   /* Retry power limit if ACK not received within 10 s (SPINE subscription race at connect) */
   if (connected_ && have_remote_entity_ && pending_limit_w_ >= 0.0f &&
       (now - pending_limit_ms_) >= 10000u) {
     ESP_LOGW(TAG, "%s limit %.0f W unacknowledged — retrying", instance_name_.c_str(), pending_limit_w_);
-    set_limit(pending_limit_w_);
+    write_limit_(pending_limit_w_, pending_limit_active_);
   }
 
 }
@@ -656,6 +724,10 @@ void EebusEgComponent::start_heartbeat_test() {
 }
 
 void EebusEgComponent::set_limit(float watts) {
+  write_limit_(watts, watts > 0.0f);
+}
+
+void EebusEgComponent::write_limit_(float watts, bool active) {
   if (!std::isfinite(watts) || watts < 0.0f) {
     ESP_LOGW(TAG, "Invalid LPC power limit rejected");
     return;
@@ -665,19 +737,32 @@ void EebusEgComponent::set_limit(float watts) {
     return;
   }
 
-  /* Device minimum: some devices silently ignore active limits below a threshold
-   * (WP: 4200 W). Configurable per instance via set_min_limit_w(); 0 disables. */
   if (watts > 0.0f && min_limit_w_ > 0.0f && watts < min_limit_w_) {
     ESP_LOGW(TAG, "%s: clamping %.0f W → %.0f W (device minimum)",
              instance_name_.c_str(), watts, min_limit_w_);
     watts = min_limit_w_;
   }
 
+  ScaledValue nominal_max{};
+  const EebusError nominal_err = EgLpcGetPowerConsumptionNominalMax(
+      eg_lpc_, &remote_entity_addr_, &nominal_max);
+  ScaledValue failsafe_limit{};
+  const EebusError failsafe_err = EgLpcGetFailsafeConsumptionActivePowerLimit(
+      eg_lpc_, &remote_entity_addr_, &failsafe_limit);
+  ESP_LOGI(TAG, "%s LPC capabilities: nominal max=%lld scale=%d err=%d; failsafe=%lld scale=%d err=%d",
+           instance_name(), (long long)nominal_max.value, (int)nominal_max.scale, (int)nominal_err,
+           (long long)failsafe_limit.value, (int)failsafe_limit.scale, (int)failsafe_err);
+
   LoadLimit limit;
   memset(&limit, 0, sizeof(limit));
-  limit.delete_duration = true;
+  LoadLimit observed_limit{};
+  const bool observed_limit_known = EgLpcGetActiveConsumptionPowerLimit(
+      eg_lpc_, &remote_entity_addr_, &observed_limit) == kEebusErrorOk;
+  limit.delete_duration = active && (!observed_limit_known || !observed_limit.delete_duration);
+  ESP_LOGD(TAG, "%s LPC write: cached limit=%s, delete duration=%s", instance_name(),
+           observed_limit_known ? "known" : "unknown", limit.delete_duration ? "yes" : "no");
 
-  if (watts <= 0.0f) {
+  if (!active) {
     limit.value.value = 99999; /* placeholder — value is ignored when is_active=false */
     limit.value.scale = 0;
     limit.is_active   = false;
@@ -689,17 +774,46 @@ void EebusEgComponent::set_limit(float watts) {
     ESP_LOGI(TAG, "Setting %s power limit: %.0f W", instance_name_.c_str(), watts);
   }
 
+  active_limit_confirmed_ = false;
+  pending_limit_w_ = watts;
+  pending_limit_active_ = active;
+  pending_limit_ms_ = millis();
+  limit_readback_ready_ = false;
   EebusError err = EgLpcSetActiveConsumptionPowerLimit(
-      eg_lpc_, &remote_entity_addr_, &limit, NULL, NULL);
+      eg_lpc_, &remote_entity_addr_, &limit,
+      [](const ResultMessage* reply, const FeatureAddressType*, EebusError result, void* context) {
+        auto* self = static_cast<EebusEgComponent*>(context);
+        if (result != kEebusErrorOk) {
+          ESP_LOGW(TAG, "%s LPC write result failed: %d", self->instance_name(), (int)result);
+          return;
+        }
+        if (!reply || !reply->result_data || !reply->result_data->error_number) {
+          ESP_LOGW(TAG, "%s LPC write result missing error number", self->instance_name());
+          return;
+        }
+        const auto error_number = *reply->result_data->error_number;
+        if (error_number != kErrorNumberTypeNoError) {
+          ESP_LOGE(TAG, "%s LPC write rejected: SPINE error %u (%s)", self->instance_name(),
+                   (unsigned)error_number,
+                   reply->result_data->description ? reply->result_data->description : "no description");
+          return;
+        }
+        ESP_LOGD(TAG, "%s LPC write accepted; awaiting matching limit state", self->instance_name());
+      }, this);
   if (err != kEebusErrorOk) {
     ESP_LOGE(TAG, "SetActiveConsumptionPowerLimit failed: %d", (int)err);
     pending_limit_ms_ = millis();  // push back retry so error path doesn't flood
     return;
   }
 
-  active_limit_w_  = watts > 0.0f ? watts : 0.0f;
-  pending_limit_w_ = active_limit_w_;
-  pending_limit_ms_ = millis();
+  const EebusError read_err = EgLpcReadActiveConsumptionPowerLimit(
+      eg_lpc_, &remote_entity_addr_,
+      [](const ReplyMessage* reply, const FeatureAddressType*, EebusError result, void* context) {
+        if (reply && result == kEebusErrorOk)
+          static_cast<EebusEgComponent*>(context)->limit_readback_ready_ = true;
+      }, this);
+  if (read_err != kEebusErrorOk)
+    ESP_LOGW(TAG, "%s LPC verification read failed: %d", instance_name_.c_str(), (int)read_err);
 }
 
 /* =========================================================================
@@ -1093,8 +1207,11 @@ void EebusEgComponent::on_entity_disconnect(const EntityAddressType* /*addr*/) {
   last_heartbeat_ms_  = 0;
   have_remote_entity_ = false;
   active_limit_w_          = 0.0f;  /* WP applies its own failsafe while disconnected — we don't control it */
+  active_limit_confirmed_  = false;
+  current_power_updated_ms_ = 0;
   current_power_w_         = 0.0f;  /* stale reading no longer valid */
   pending_limit_w_         = -1.0f;
+  limit_readback_ready_    = false;
   uc_dump_at_ms_           = 0;
   remote_uc_seen_          = {};
   publish_supported_use_cases_();
@@ -1117,6 +1234,13 @@ void EebusEgComponent::on_entity_disconnect(const EntityAddressType* /*addr*/) {
 }
 
 void EebusEgComponent::on_power_limit_ack(float watts, bool active) {
+  active_limit_w_ = active && std::isfinite(watts) ? watts : 0.0f;
+  if (pending_limit_w_ >= 0.0f && !lpc_limit_matches(pending_limit_w_, watts, active, pending_limit_active_)) {
+    active_limit_confirmed_ = false;
+    ESP_LOGD(TAG, "%s LPC state %.0f W active=%s does not confirm pending %.0f W",
+             instance_name_.c_str(), watts, active ? "yes" : "no", pending_limit_w_);
+    return;
+  }
   if (active) {
     ESP_LOGD(TAG, "%s ACK limit %.0f W active=yes", instance_name_.c_str(), watts);
     active_limit_w_ = watts;
@@ -1125,10 +1249,12 @@ void EebusEgComponent::on_power_limit_ack(float watts, bool active) {
     active_limit_w_ = 0.0f;
   }
   pending_limit_w_ = -1.0f;  /* ACK received — cancel any pending retry */
+  active_limit_confirmed_ = active && std::isfinite(watts) && watts >= 0.0f;
 }
 
 void EebusEgComponent::on_mpc_measurement(float watts) {
   current_power_w_ = watts;
+  current_power_updated_ms_ = millis();
   for (auto* t : power_triggers_) t->trigger(watts);
 }
 
@@ -1552,8 +1678,11 @@ void EebusEgComponent::forget_pairing() {
   last_heartbeat_ms_   = 0;
   have_remote_entity_  = false;
   active_limit_w_      = 0.0f;
+  active_limit_confirmed_ = false;
+  current_power_updated_ms_ = 0;
   current_power_w_     = 0.0f;
   pending_limit_w_     = -1.0f;
+  limit_readback_ready_ = false;
   uc_dump_at_ms_       = 0;
   remote_uc_seen_      = {};
   remote_spine_addr_   = {};

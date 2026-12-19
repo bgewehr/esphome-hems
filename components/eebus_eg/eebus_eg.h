@@ -25,6 +25,7 @@
 #include <atomic>
 #include <string>
 #include <vector>
+#include "lpc_limit.h"
 #include "semp_diagnostics.h"
 
 #include "esphome/core/component.h"
@@ -90,11 +91,13 @@ class EebusEgComponent : public Component {
     failsafe_limit_w_   = w;
     failsafe_set_       = false;
     failsafe_retry_ms_  = 0;
+    failsafe_read_ready_ = 0;
   }
   void update_failsafe_duration_s(uint32_t s) {
     failsafe_duration_s_ = s;
     failsafe_set_        = false;
     failsafe_retry_ms_   = 0;
+    failsafe_read_ready_ = 0;
   }
 
   /* Trigger registration */
@@ -106,6 +109,7 @@ class EebusEgComponent : public Component {
    * Public API — callable from YAML lambdas
    * -------------------------------------------------------------------- */
   void set_limit(float watts);
+  void set_active_limit(float watts) { write_limit_(watts, true); }
   void clear_limit() { set_limit(0.0f); }
   void request_semp_read();
   const char* semp_read_status() const;
@@ -148,7 +152,9 @@ class EebusEgComponent : public Component {
   bool        is_heartbeat_alarm() const { return heartbeat_alarm_; }
   bool        mpc_connected()      const { return mpc_connected_; }
   float       current_power_w()    const { return current_power_w_; }
+  uint32_t    current_power_updated_ms() const { return current_power_updated_ms_; }
   float       active_limit_w()     const { return active_limit_w_; }
+  bool        active_limit_confirmed() const { return connected_ && active_limit_confirmed_; }
   std::string remote_ski()         const { return remote_ski_; }
   std::string remote_spine_addr()  const { return remote_spine_addr_; }
   std::string local_ski()          const { return local_ski_; }
@@ -177,7 +183,10 @@ class EebusEgComponent : public Component {
   void on_entity_disconnect(const EntityAddressType* addr);
   void on_power_limit_ack(float watts, bool active);
   void on_mpc_measurement(float watts);
-  void on_mpc_state_(bool connected) { mpc_connected_ = connected; }
+  void on_mpc_state_(bool connected) {
+    mpc_connected_ = connected;
+    current_power_updated_ms_ = 0;
+  }
   void on_heartbeat_received_() { last_heartbeat_ms_ = millis(); }
 
   /* Public for ServiceReader vtable access */
@@ -195,6 +204,7 @@ class EebusEgComponent : public Component {
   void on_ship_data_exchange_(const char* ski);  /* called by vtable on kDataExchange */
 
  protected:
+  void write_limit_(float watts, bool active);
   bool load_or_generate_cert_(uint8_t** cert_out, size_t* cl_out, uint8_t** key_out, size_t* kl_out);
   bool store_cert_nvs_(const uint8_t* c, size_t cl, const uint8_t* k, size_t kl);
   bool load_cert_nvs_(uint8_t** c, size_t* cl, uint8_t** k, size_t* kl);
@@ -247,14 +257,20 @@ class EebusEgComponent : public Component {
   bool        service_started_    {false};
   bool        failsafe_set_       {false};
   uint32_t    failsafe_retry_ms_  {0};
+  std::atomic<bool> failsafe_read_requested_{false};
+  std::atomic<uint8_t> failsafe_read_ready_{0};
   bool        startup_mdns_done_  {false};
   uint32_t    startup_mdns_at_ms_ {0};
   uint32_t    pairing_advert_at_ms_{0};
-  float       current_power_w_    {0.0f};
-  float       active_limit_w_     {0.0f};
-  float       min_limit_w_        {4200.0f};
+  std::atomic<float> current_power_w_{0.0f};
+  std::atomic<uint32_t> current_power_updated_ms_{0};
+  std::atomic<float> active_limit_w_{0.0f};
+  std::atomic<bool> active_limit_confirmed_{false};
+  float       min_limit_w_        {0.0f};
   float       pending_limit_w_    {-1.0f};  /* -1 = no pending limit */
+  bool        pending_limit_active_{false};
   uint32_t    pending_limit_ms_   {0};
+  std::atomic<bool> limit_readback_ready_{false};
   uint32_t    uc_dump_at_ms_      {0};
   uint32_t    last_heartbeat_ms_  {0};
   text_sensor::TextSensor* supported_use_cases_text_sensor_ {nullptr};
