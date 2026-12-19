@@ -2,6 +2,44 @@
 # Requires: hems_cs (from eebus-cs.yaml)
 # Exports:  hems_eg1, eg1_device_type, sg_eebus_eg1
 
+globals:
+  - id: budget_last_eg1
+    type: float
+    initial_value: '-1.0f'
+  - id: eg1_budget_device
+    type: esphome::power_distribution::ConsumerDevice
+
+esphome:
+  on_boot:
+    - priority: 700.0
+      then:
+        - lambda: |-
+            id(eg1_budget_device) = {"EG1", [](uint32_t now) {
+              using esphome::power_distribution::Consumer;
+              using esphome::power_distribution::SolarSample;
+              const SolarSample reported = id(hems_eg1).mpc_connected()
+                  ? SolarSample{id(hems_eg1).current_power_w(), id(hems_eg1).current_power_updated_ms()}
+                  : SolarSample{};
+              const auto measured = esphome::power_distribution::metered_sample(
+                  reported, id(hp_budget_reading), now, 30000.0f, 5000);
+              return Consumer{id(eg1_budget_prio).state, id(eg1_budget_min).state,
+                  id(eg1_budget_max).state, 1.0f, measured,
+                  id(hems_eg1).active_limit_w(), id(budget_last_eg1),
+                  id(hems_eg1).is_connected() && !id(hems_eg1).remote_ski().empty(),
+                  id(hems_eg1).active_limit_confirmed(), measured.valid(now)};
+            }, [](float watts) {
+              if (!id(hems_eg1).is_connected()) return;
+              if (id(budget_last_eg1) < 0.0f || std::abs(watts - id(budget_last_eg1)) >= 1.0f) {
+                id(hems_eg1).set_active_limit(watts);
+                id(budget_last_eg1) = watts;
+              }
+            }, []() {
+              id(budget_last_eg1) = -1.0f;
+              if (id(hems_eg1).is_connected()) id(hems_eg1).clear_limit();
+            }};
+            if (!id(budget_devices).add(&id(eg1_budget_device)))
+              ESP_LOGE("budget_device", "EG1 registration failed");
+
 web_server:
   sorting_groups:
     - id: sg_eebus_eg1
@@ -22,6 +60,7 @@ select:
     options:
       - "Wärmepumpe"
       - "Wallbox"
+      - "Klimaanlage"
     initial_option: "Wärmepumpe"
     restore_value: true
     optimistic: true
@@ -42,16 +81,14 @@ eebus_eg:
       - lambda: |-
           ESP_LOGI("eebus", "EG1 (%s) connected — native power limiting active",
                    id(eg1_device_type).current_option().c_str());
-          if (id(hems_cs).is_limit_active()) {
-            float lim = id(hems_cs).current_limit_w();
-            ESP_LOGW("eebus", "EG1 reconnect: re-applying active LPC limit %.0f W", lim);
-            id(hems_eg1).set_limit(lim);
-          }
+          id(budget_last_eg1) = -1.0f;
+      - script.execute: update_grid_limit
 
     on_eg_disconnected:
       - lambda: |-
           ESP_LOGI("eebus", "EG1 (%s) disconnected — relay fallback available",
                    id(eg1_device_type).current_option().c_str());
+      - script.execute: distribute_budget
 
 sensor:
   # --- EG1 (sg_eebus_eg1, weights 1-2) ---
@@ -185,36 +222,6 @@ text_sensor:
     entity_category: diagnostic
     update_interval: never
 
-  - platform: template
-    name: "${device_name} EG1 OSSHPCF Read Status"
-    id: eg1_osshpcf_read_status
-    icon: "mdi:message-reply-text"
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: sg_eebus_eg1
-      sorting_weight: 9
-    update_interval: 1s
-    lambda: |-
-      const std::string status = id(hems_eg1).semp_read_status();
-      if (id(eg1_osshpcf_read_status).has_state() &&
-          id(eg1_osshpcf_read_status).state == status) {
-        return {};
-      }
-      return status;
-
-  - platform: template
-    name: "${device_name} EG1 OSSHPCF Binding Status"
-    id: eg1_osshpcf_binding_status
-    filters:
-      - lambda: 'if (id(eg1_osshpcf_binding_status).has_state() && id(eg1_osshpcf_binding_status).state == x) return {}; return x;'
-    icon: "mdi:link-check"
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: sg_eebus_eg1
-      sorting_weight: 9.2
-    update_interval: 5s
-    lambda: "return id(hems_eg1).semp_binding_status();"
-
 number:
   # --- EG1 failsafe configuration (sg_eebus_eg1, weights 30-31) ---
   - platform: template
@@ -286,7 +293,7 @@ number:
     min_value: 0
     max_value: 20000
     step: 100
-    initial_value: 4200   # WP ignoriert kleinere aktive Limits ohnehin
+    initial_value: 4200   # Bestaetigter EG1-LPC-Anteil, keine technische WP-Mindestleistung
     restore_value: true
     optimistic: true
 
@@ -308,16 +315,6 @@ number:
     optimistic: true
 
 button:
-  - platform: template
-    name: "${device_name} EG1 OSSHPCF Daten lesen"
-    icon: "mdi:database-arrow-down"
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: sg_eebus_eg1
-      sorting_weight: 18
-    on_press:
-      - lambda: "id(hems_eg1).request_semp_read();"
-
   # --- EG1 Pairing (sg_eebus_eg1, weights 10-11) ---
   - platform: template
     disabled_by_default: true

@@ -151,6 +151,13 @@ Flexibilitaetsangebot oder die Zustellung zukuenftiger Aenderungsmeldungen.
 
 ### Manueller Read mit Antwortnachweis
 
+Die OSSHPCF-Statusfelder und der Read-Button liegen im separat eingebundenen
+Paket `osshpcf-diagnostics.yaml` und in der eigenen Web-Gruppe
+`OSSHPCF Diagnose (EG1)`, nicht im generischen EG-Template. Die Hauptkonfiguration
+bindet das Paket fuer die bestehende Diagnoseaufnahme ein. Entity-Namen und
+HTTP-Pfade bleiben unveraendert. Das OSSHPCF-Eventlogging bleibt unabhaengig
+von diesem UI-Paket in der EEBus-Komponente erhalten.
+
 Seit 2026-10-07 kann `EG1 OSSHPCF Daten lesen` den aktuellen SEMP-Zustand
 ohne Neustart erneut anfordern. `EG1 OSSHPCF Read Status` unterscheidet:
 

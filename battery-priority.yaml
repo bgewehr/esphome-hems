@@ -40,6 +40,10 @@ switch:
     id: charge_battery_first
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - script.execute: solar_policy_update
+    on_turn_off:
+      - script.execute: solar_policy_update
     icon: "mdi:battery-arrow-up"
     web_server:
       sorting_group_id: sg_fronius
@@ -49,6 +53,10 @@ switch:
     id: charge_ev_solar_support_only
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - script.execute: solar_policy_update
+    on_turn_off:
+      - script.execute: solar_policy_update
     icon: "mdi:solar-power"
     web_server:
       sorting_group_id: sg_fronius
@@ -58,6 +66,10 @@ switch:
     id: charge_ev_solar_limit
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - script.execute: solar_policy_update
+    on_turn_off:
+      - script.execute: solar_policy_update
     icon: "mdi:ev-station"
     web_server:
       sorting_group_id: sg_fronius
@@ -67,6 +79,10 @@ switch:
     id: charge_ev_grid_low_solar
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - script.execute: solar_policy_update
+    on_turn_off:
+      - script.execute: solar_policy_update
     icon: "mdi:transmission-tower"
     web_server:
       sorting_group_id: sg_fronius
@@ -174,8 +190,9 @@ text_sensor:
       sorting_group_id: sg_fronius
       sorting_weight: 16.4
 
-interval:
-  - interval: 2s
+script:
+  - id: solar_policy_update
+    mode: single
     then:
       - lambda: |-
           using namespace esphome::power_distribution;
@@ -253,3 +270,10 @@ interval:
             id(solar_policy_status).publish_state(status);
             ESP_LOGW("solar_policy", "%s", status.c_str());
           }
+      - script.execute: distribute_budget
+      - script.execute: xemex_update
+
+interval:
+  - interval: 2s
+    then:
+      - script.execute: solar_policy_update

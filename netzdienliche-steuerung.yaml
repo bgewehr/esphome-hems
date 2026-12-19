@@ -5,22 +5,21 @@
 #         mit eebus-cs.yaml — Plugin-Pattern).
 # Teil 2: §14a Budget-Verteilung — teilt das CS-Limit auf die steuerbaren
 #         Geräte auf. Konzept: docs/power-distribution-concept.md
-#         (strikte Priorität mit Sockeln).
+#         (strikte Priorität mit Sockeln und optionaler Messwertregelung).
 #
 #         Budget = P_Limit(VNB) + 0.8 × PV-Überschuss  (PV abzüglich
 #                  Haushaltsverbrauch; Batterie-Entladung noch nicht angerechnet)
 #         Runde 1: jedem verbundenen Gerät in Prioritätsreihenfolge seinen
 #                  Sockel (Min). Runde 2: Rest bis zum Deckel (Max).
-#         Betreiber-Parameter (Priorität/Min/Max) liegen bei den Instanzen:
-#         eebus-eg-1.yaml / eebus-eg-2.yaml, unterhalb der Failsafe-Optionen.
-#         Der lokale EV-Ladepfad (ct*addon + relay_1) nimmt als dritter
-#         Verbraucher an derselben Budget-Verteilung teil.
+#         Betreiber-Parameter, Messwertbildung und Stellbefehle liegen
+#         bei den registrierten Geraeten, hinter demselben ConsumerDevice-Port.
 #
 # Requires: hems_cs, relay_1, power_limit_events, last_enwg_event, sg_netz
-#           (eebus-cs.yaml), hems_eg1 (eebus-eg-1.yaml), hems_eg2
-#           (eebus-eg-2.yaml), fronius_solar_power (fronius-gen24.yaml),
-#           ct1addon..ct3addon, ladebegrenzung_addon (xemex-csmb.yaml),
+#           (eebus-cs.yaml), registrierte ConsumerDevice-Ports,
+#           gemeinsame Erzeugungs-/Speicherdaten (fronius-gen24.yaml),
 #           status_led, ha_time (esphome-hems.yaml)
+
+power_distribution:
 
 eebus_cs:
   id: hems_cs
@@ -31,42 +30,57 @@ eebus_cs:
     - text_sensor.template.publish:
         id: last_enwg_event
         state: !lambda 'return std::string("Aktiviert (EEBus): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-    # CT-Addons setzt der Budget-Verteiler aus dem EV-Anteil (distribute_budget)
-    - light.turn_on:
-        id: status_led
-        effect: "Paragraph14a Warning Flash"
-    - switch.turn_on: relay_1
-    - script.execute: distribute_budget
+    - script.execute: update_grid_limit
   on_limit_cleared:
     - text_sensor.template.publish:
         id: last_enwg_event
         state: !lambda 'return std::string("Beendet (EEBus): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-    - lambda: "id(ev_budget_override_active) = false;"
-    - number.set:
-        id: ev_limit_w
-        value: !lambda "return id(ev_user_limit_w);"
-    - light.turn_off:
-        id: status_led
-    - switch.turn_off: relay_1
-    - lambda: |-
-        id(budget_last_eg1) = -1.0f;
-        id(budget_last_eg2) = -1.0f;
-        id(budget_last_ev)  = -1.0f;
-        id(hems_eg1).clear_limit();
-        id(hems_eg2).clear_limit();
-        id(budget_distribution_status).publish_state("kein Limit aktiv");
+    - script.execute: update_grid_limit
 
 globals:
-  # zuletzt gesendete Anteile — Hysterese (>100 W) und Neusenden nach Aktivierung
-  - id: budget_last_eg1
-    type: float
-    initial_value: '-1.0f'
-  - id: budget_last_eg2
-    type: float
-    initial_value: '-1.0f'
-  - id: budget_last_ev
-    type: float
-    initial_value: '-1.0f'
+  - id: budget_devices
+    type: esphome::power_distribution::ConsumerDevices<3>
+  - id: dynamic_budget_controller
+    type: esphome::power_distribution::PriorityAllocator<3>
+
+switch:
+  - platform: template
+    name: "${device_name} Budget dynamische Freigabe"
+    id: budget_dynamic_enabled
+    icon: "mdi:transmission-tower-import"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_netz
+      sorting_weight: 8
+    on_turn_on:
+      - lambda: |-
+          id(dynamic_budget_controller).reset();
+      - script.execute: distribute_budget
+    on_turn_off:
+      - lambda: |-
+          id(dynamic_budget_controller).reset();
+      - script.execute: distribute_budget
+
+number:
+  - platform: template
+    name: "${device_name} Budget dynamische Reserve"
+    id: budget_dynamic_reserve
+    icon: "mdi:shield-outline"
+    unit_of_measurement: "W"
+    min_value: 0
+    max_value: 5000
+    step: 100
+    initial_value: 1000
+    restore_value: true
+    optimistic: true
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_netz
+      sorting_weight: 9
+    on_value:
+      - script.execute: distribute_budget
 
 text_sensor:
   # --- aktueller Verteilstand (sg_netz, weight 7) ---
@@ -81,16 +95,58 @@ text_sensor:
       sorting_weight: 7
     update_interval: never
 
+  - platform: template
+    name: "${device_name} Budget-Details"
+    id: budget_distribution_details
+    entity_category: diagnostic
+    disabled_by_default: true
+    web_server:
+      sorting_group_id: sg_netz
+      sorting_weight: 7.1
+    update_interval: never
+    filters:
+      - lambda: 'if (id(budget_distribution_details).has_state() && id(budget_distribution_details).state == x) return {}; return x;'
+
 script:
+  - id: update_grid_limit
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return esphome::power_distribution::grid_limit(
+                  id(hems_cs).is_limit_active(), id(hems_cs).current_limit_w(),
+                  id(grid_provider_switch).state, id(manual_enwg_test).state,
+                  id(enwg_local_budget_w).state).active;
+          then:
+            - light.turn_on:
+                id: status_led
+                effect: "Paragraph14a Warning Flash"
+            - switch.turn_on: relay_1
+            - script.execute: distribute_budget
+          else:
+            - lambda: |-
+                id(dynamic_budget_controller).reset();
+                id(budget_devices).clear();
+                id(budget_distribution_status).publish_state("kein Limit aktiv");
+                id(budget_distribution_details).publish_state("{\"active\":false}");
+            - light.turn_off:
+                id: status_led
+            - switch.turn_off: relay_1
+
   - id: distribute_budget
     mode: single
     then:
       - lambda: |-
-          if (!id(hems_cs).is_limit_active()) return;
+          const auto grid = esphome::power_distribution::grid_limit(
+              id(hems_cs).is_limit_active(), id(hems_cs).current_limit_w(),
+              id(grid_provider_switch).state, id(manual_enwg_test).state,
+              id(enwg_local_budget_w).state);
+          if (!grid.active) return;
 
           const uint32_t now = millis();
           const uint32_t max_age_ms = 10000;
-          float limit = id(hems_cs).current_limit_w();
+          float limit = grid.watts;
           float pv = id(fronius_solar_power).state;
           float house = id(fronius_house_power).state;
           float battery = id(fronius_battery_power).state;
@@ -121,90 +177,34 @@ script:
             const float generation_surplus = surplus_valid && std::isfinite(reservation)
               ? std::max(0.0f, pv * 0.95f + battery_discharge - house - reservation) : 0.0f;
 
-          // Drei steuerbare Verbraucher: WP (EG1), EV (Xemex CSMB), WB (EG2).
-          // kind 0 = EEBus-EG-Instanz, kind 1 = EV-Ladepfad (CT-Addons)
-          struct Dev {
-            const char* tag;
-            int kind;
-            esphome::eebus_eg::EebusEgComponent* eg;
-            float prio, pmin, pmax, share;
-            bool can_run;
-          };
-          // EV-Deckel: Budget-Max UND manueller Slider (Nutzerwunsch) gelten beide
-          float ev_cap = std::min(id(ev_budget_max).state, id(ev_user_limit_w));
-            const uint8_t solar_options = (id(charge_battery_first).state ? 1 : 0) |
-              (id(charge_ev_solar_support_only).state ? 2 : 0) |
-              (id(charge_ev_grid_low_solar).state ? 4 : 0);
-            ev_cap = esphome::power_distribution::solar_ev_limit(
-              ev_cap, id(charge_ev_solar_support_only).state,
-              id(solar_ev_permitted) && solar_options == id(solar_policy_options),
-              id(solar_policy_updated_ms), now);
-          Dev devs[3] = {
-            { "WP", 0, id(hems_eg1), id(eg1_budget_prio).state,
-              id(eg1_budget_min).state, id(eg1_budget_max).state, 0.0f, true },
-            { "EV", 1, nullptr, id(ev_budget_prio).state,
-              std::min(id(ev_budget_min).state, ev_cap), ev_cap, 0.0f, true },
-            { "WB", 0, id(hems_eg2), id(eg2_budget_prio).state,
-              id(eg2_budget_min).state, id(eg2_budget_max).state, 0.0f, true },
-          };
-          // verbunden zaehlt fuer EG nur mit gueltiger Remote-SKI; EV ist lokal
-          auto dev_ok = [](Dev& d) {
-            if (d.kind == 1) return true;
-            return d.eg->is_connected() && !d.eg->remote_ski().empty();
-          };
-          // Prioritaet sortieren (3 Elemente, insertion sort)
-          for (int i = 1; i < 3; i++)
-            for (int j = i; j > 0 && devs[j].prio < devs[j-1].prio; j--)
-              std::swap(devs[j], devs[j-1]);
-
-          float rest = budget;
-          // Runde 1: Sockel in Prioritaetsreihenfolge
-          for (auto &d : devs) {
-            if (!dev_ok(d)) continue;
-            d.can_run = d.pmin <= 0.0f || rest >= d.pmin;
-            if (!d.can_run) continue;
-            d.share = d.pmin;
-            rest -= d.share;
+          using esphome::power_distribution::Consumer;
+          const auto adapters = id(budget_devices).snapshot(now);
+          std::array<Consumer, 3> consumers;
+          for (size_t index = 0; index < adapters.size(); ++index) consumers[index] = adapters[index].input;
+          const auto shares = id(dynamic_budget_controller).step(budget, consumers,
+              id(budget_dynamic_enabled).state, id(budget_dynamic_reserve).state, now);
+          for (const bool reductions : {true, false}) {
+            for (size_t index = 0; index < adapters.size(); ++index) {
+              const auto &adapter = adapters[index];
+              if (adapter.input.enabled && (shares[index] < adapter.input.issued_w) == reductions)
+                adapter.apply(shares[index]);
+            }
           }
-          // Runde 2: Rest bis zum Deckel
-          for (auto &d : devs) {
-            if (!dev_ok(d) || !d.can_run) continue;
-            float take = std::min(d.pmax - d.share, rest);
-            if (take > 0.0f) { d.share += take; rest -= take; }
-          }
-
-          // Anwenden mit 100-W-Hysterese.
-          // EG: share==0 wird als 1 W aktives Limit gesendet (set_limit(0) = loeschen).
-          // EV: share -> Addon-Ampere fuers CSMB (Formel wie EV-Leistungsbegrenzung).
           std::string status;
-          for (auto &d : devs) {
+          for (size_t index = 0; index < adapters.size(); ++index) {
+            const auto &adapter = adapters[index];
             char buf[48];
-            if (!dev_ok(d)) {
-              snprintf(buf, sizeof(buf), "%s: nicht verbunden", d.tag);
-              status += status.empty() ? buf : std::string(" | ") + buf;
-              continue;
-            }
-            float* last = (d.kind == 1) ? &id(budget_last_ev)
-                        : (d.eg == id(hems_eg1)) ? &id(budget_last_eg1)
-                                                 : &id(budget_last_eg2);
-            if (d.kind == 1) {
-              if (fabsf(d.share - *last) > 100.0f ||
-                  fabsf(id(ev_limit_w).state - d.share) > 100.0f || *last < 0.0f) {
-                *last = d.share;
-                id(ev_budget_override_active) = true;
-                id(ev_limit_w).make_call().set_value(d.share).perform();
-                id(ev_budget_override_active) = false;
-              }
-            } else {
-              float send_w = d.share > 0.0f ? d.share : 1.0f;
-              if (fabsf(send_w - *last) > 100.0f || *last < 0.0f) {
-                d.eg->set_limit(send_w);
-                *last = send_w;
-              }
-            }
-            snprintf(buf, sizeof(buf), "%s: %.0f W", d.tag, d.share);
+            if (adapter.input.enabled)
+              snprintf(buf, sizeof(buf), "%s: %.0f W", adapter.name, shares[index]);
+            else snprintf(buf, sizeof(buf), "%s: nicht verbunden", adapter.name);
             status += status.empty() ? buf : std::string(" | ") + buf;
           }
+            const std::string dynamic_status = id(dynamic_budget_controller).priority_conflict()
+              ? " | Prioritaet doppelt"
+              : !id(budget_dynamic_enabled).state ? ""
+              : id(dynamic_budget_controller).fault() ? " | Dynamik: Ueberlast gesperrt"
+              : !id(dynamic_budget_controller).ready() ? " | Dynamik: statischer Rueckfall"
+              : " | Dynamik: Prioritaetsregelung";
           char head[96];
           if (!limit_valid) {
             snprintf(head, sizeof(head), "Limit ungueltig -> ");
@@ -214,15 +214,69 @@ script:
           } else {
             snprintf(head, sizeof(head), "Limit %.0f + Erzeugungszuschlag 0 (Daten alt) -> ", limit);
           }
-          id(budget_distribution_status).publish_state(std::string(head) + status);
-          ESP_LOGW("budget", "Verteilung: %s%s (Rest %.0f W)", head, status.c_str(), rest);
+          const std::string distribution = std::string(head) + status + dynamic_status;
+          const auto details = json::build_json([&](JsonObject root) {
+            root["active"] = true;
+            root["budget"] = budget;
+            root["grid"] = limit;
+            root["source"] = id(hems_cs).is_limit_active() ? "EEBus"
+                : id(manual_enwg_test).state ? "Simulation" : "DI1";
+            root["generation"] = 0.8f * generation_surplus;
+            root["generation_valid"] = surplus_valid && battery_valid && std::isfinite(reservation);
+            bool lost = false;
+            bool pending = false;
+            auto items = root["consumers"].to<JsonArray>();
+            for (size_t index = 0; index < adapters.size(); ++index) {
+              const auto &adapter = adapters[index];
+              const auto &input = adapter.input;
+              lost = lost || (!input.enabled && input.issued_w >= 0.0f);
+              const bool confirmed = input.settled && std::isfinite(input.confirmed_w) &&
+                  std::abs(input.confirmed_w - shares[index]) < input.quantum_w;
+              pending = pending || (input.enabled && !confirmed);
+              auto item = items.add<JsonObject>();
+              item["name"] = adapter.name;
+              item["priority"] = input.priority;
+              item["enabled"] = input.enabled;
+              item["share"] = shares[index];
+              item["minimum"] = input.minimum_w;
+              item["maximum"] = input.maximum_w;
+              item["quantum"] = input.quantum_w;
+              item["measurement_updated_ms"] = input.measured.updated_ms;
+              item["fresh"] = input.fresh;
+              item["settled"] = input.settled;
+              item["issued"] = input.issued_w;
+              item["feedback_label"] = adapter.feedback;
+              if (input.enabled && input.fresh && input.measured.valid(now))
+                item["measured"] = input.measured.watts;
+              if (input.enabled && std::isfinite(input.confirmed_w) && input.confirmed_w >= 0.0f)
+                item["feedback"] = input.confirmed_w;
+              item["status"] = !input.enabled ? "getrennt" : !input.fresh ? "Messwert alt"
+                  : !confirmed ? "wartet" : "bereit";
+            }
+            root["status"] = !id(budget_devices).complete() ? "Geraetevertrag unvollstaendig"
+              : id(dynamic_budget_controller).priority_conflict() ? "Prioritaet doppelt"
+              : !limit_valid ? "Limit ungueltig" : lost ? "Teilnehmer fehlt"
+                : id(dynamic_budget_controller).fault() ? "Ueberlast gesperrt"
+                : pending ? "Wartet auf Stellwerte"
+                : !id(budget_dynamic_enabled).state ? "Statisch"
+                : !id(dynamic_budget_controller).ready() ? "Statischer Rueckfall" : "Dynamik bereit";
+          });
+          id(budget_distribution_details).publish_state(details);
+          if (id(budget_distribution_status).state != distribution) {
+            id(budget_distribution_status).publish_state(distribution);
+            ESP_LOGI("budget", "Verteilung: %s", distribution.c_str());
+          }
 
 interval:
   # PV ändert sich — Anteile bei aktivem Limit regelmäßig nachführen
-  - interval: 30s
+  - interval: 1s
     then:
       - if:
           condition:
-            lambda: "return id(hems_cs).is_limit_active();"
+            lambda: |-
+              return esphome::power_distribution::grid_limit(
+                  id(hems_cs).is_limit_active(), id(hems_cs).current_limit_w(),
+                  id(grid_provider_switch).state, id(manual_enwg_test).state,
+                  id(enwg_local_budget_w).state).active;
           then:
             - script.execute: distribute_budget

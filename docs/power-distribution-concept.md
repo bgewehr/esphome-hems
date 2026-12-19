@@ -1,6 +1,6 @@
 # Konzept: §14a-Leistungsbudget-Verteilung im HEMS
 
-Code- und Dokumentationsabgleich: 2026-10-17. Datierte Hardwaretests unten
+Code- und Dokumentationsabgleich: 2026-11-06. Datierte Hardwaretests unten
 bleiben auf ihren jeweiligen Firmwarestand begrenzt.
 
 Wie entscheidet der Betreiber des HEMS, welches Gerät wie viel Leistung aus dem
@@ -44,24 +44,278 @@ Netzentgelte):
    keine hier nachgewiesene regulatorische Toleranz. Ein konfigurierter
    Failsafe ersetzt keinen gemessenen Ausfalltest.
 
-## 2. Ist-Zustand im esphome-hems (Codeabgleich 2026-10-17)
+## 2. Ist-Zustand im esphome-hems (Codeabgleich 2026-11-06)
 
 Der Prioritätsverteiler in `netzdienliche-steuerung.yaml` berechnet bei
-aktivem CS-Limit und alle 30 Sekunden das Netzbudget mit 80 % des gueltigen
+aktivem EEBus-CS-Limit, DI1 oder Simulation und jede Sekunde das Netzbudget mit 80 % des gueltigen
 Erzeugungsueberschusses. PV und Batterieentladung werden als AC-Aequivalente
 beruecksichtigt, Batterieladung wird zuvor reserviert; nicht durch Erzeugung
 gedeckte Ladung reduziert das Netzbudget. Die genaue Formel steht unten.
-Anschließend sortiert der Verteiler Wärmepumpe, lokalen
-EV-Ladepfad und Wallbox nach Betreiberpriorität und verteilt atomare Sockel
+Anschliessend sortiert der generische Kern registrierte Verbraucher nach
+Betreiberprioritaet und verteilt atomare, stellrastergerechte Sockel
 sowie Restbudget bis zum jeweiligen Deckel. Die Parameter Priorität, Sockel
 und Maximum sind persistente ESPHome-Entities. Der aktuelle Verteilstand wird
-als Textsensor ausgegeben.
+als Textsensor ausgegeben. Geraetespezifische Messung und Ansteuerung liegen
+in Adaptern, nicht im Prioritaetsalgorithmus. Die Installation registriert
+aktuell EG1, den lokalen EV-Pfad und EG2; der Kern ist nicht auf drei begrenzt.
+
+Alle registrierten Geraete muessen unterschiedliche Prioritaeten melden,
+auch wenn sie gerade getrennt sind. Gleiche Prioritaeten sperren die
+statische und dynamische Verteilung mit Zuteilungen von 0 W und der Diagnose
+`Prioritaet doppelt`. Nach Korrektur wird dynamischer Spielraum erneut
+qualifiziert; eine bestehende Ueberlastsperre bleibt erhalten.
+
+### Zusammenspiel der Regelungen
+
+| Regelung | Verantwortung und Vorrang |
+| --- | --- |
+| EEBus-CS, DI1, Simulation | EEBus liefert vorrangig das gemeinsame Netzlimit; DI1/Simulation verwenden nur ohne aktives EEBus-Limit das lokale Gesamtbudget. |
+| PV und Batterie | Frische Erzeugung erhoeht das gemeinsame Budget konservativ. Batterieladung wird vorher reserviert; Batterieladen aus dem Netz vermindert das Budget. Haushaltslast vermindert nur den Erzeugungsueberschuss. |
+| Batterieprioritaet | Die Solarpolicy reserviert verfuegbare Ladeleistung vor der EV-Freigabe. Der Fronius-Schreiber setzt die Entlade-/Ladevorgabe mit Readback, Rueckfallzeit und Fehlerpause um. |
+| EV-Solaroptionen | Der EV-Port meldet den bereits durch PV-Freigabe, Solar-Limit und Speicherfreigabe begrenzten Deckel. Der Stellregler verwendet dieselbe `EvPolicy`, auch ohne Netzlimit. |
+| Prioritaetsverteiler | Kennt nur das Gesamtbudget und standardisierte Geraeteports. Sockel, Deckel und Stellraster gelten sowohl statisch als auch dynamisch; Reserve steuert nur das Ausleihen ungenutzter Leistung. |
+| Wallbox-Schutz | Frische Phasen-/Leistungsmessung, Mindeststrom, Wiederanlaufwartezeit und Ladeabbruch-Sperre koennen die Zuteilung weiter senken, niemals erhoehen. CT-Emulation ist kein physischer Leistungs-ACK. |
+| EG1/EG2 | Setzen nur ihre zugeteilte LPC-Obergrenze; Rueckmeldung und Messqualitaet bleiben geraeteseitig. OSSHPCF ist derzeit Diagnose, keine zusaetzliche Heizanforderung. |
+
+Solaroptionen werden bei Aenderung und alle zwei Sekunden ausgewertet,
+danach folgen Budgetverteilung und EV-Stellwert. Die unabhaengigen
+Ein-Sekunden-Pruefungen fuer Netzbudget und Wallbox bleiben aktiv.
+
+`Charge EV with solar support only` ist eine PV-Unterstuetzungsfreigabe,
+kein garantierter netzbezugsfreier Ueberschussregler: mehr als 500 W
+Unterstuetzung fuer 60 Sekunden gibt frei, weniger als 500 W fuer
+120 Sekunden pausiert. Mit `Charge EV with solar limit` wird die
+Freigabe zusaetzlich auf den stellrastergerechten Ladesockel begrenzt:
+4158 W technischer Schwellenwert ergeben bei 100-W-Raster 4200 W.
+Eine kleinere Netz-/Benutzergrenze wird dadurch nicht angehoben.
+
+`Charge EV from grid at low solar` darf den Solar-Deckel nur mit frischer,
+gueltiger Prognose und bereits ausgewerteter Option umgehen; Netzbudget,
+Geraetedeckel und Speicher-/Wallboxschutz bleiben verbindlich. Derzeit
+werden weder Prognose noch Prognosezeit in `SolarInputs` eingespeist,
+die Ausnahme bleibt daher gesperrt. Ein echter netzbezugsfreier
+Ueberschussregler und die Prognoseanbindung sind nicht implementiert;
+ein gemessener Ladeversuch ist fuer physische Wirksamkeit weiterhin noetig.
+
+### Einheitlicher Geraetevertrag
+
+Die Web-Anzeige verwendet fuer gleichartige Grenzen systematisch
+`EV Leistungslimit`, `EG1 Leistungslimit` und `EG2 Leistungslimit`.
+`EV Leistungslimit Stellwert` bezeichnet getrennt die interne Umsetzung,
+nicht eine physische Wallbox-Bestaetigung. Betreiberparameter heissen
+bei allen Geraeten `Budget Prioritaet`, `Budget Sockel` und `Budget Max`.
+Die Anzeige-Namen sind Aliase; bestehende ESPHome-/HA-Entity-Namen,
+IDs und Steuer-Endpunkte bleiben aus Kompatibilitaetsgruenden erhalten.
+
+Jedes Geraet registriert einen `ConsumerDevice`-Port in `ConsumerDevices`.
+Die Implementierung liegt im jeweiligen Geraetepaket, nicht in
+`distribute_budget`. Alle Ports verwenden dieselben internen Pfade:
+
+- `read(now).priority`: Betreiberprioritaet, kleiner bedeutet hoeher.
+- `read(now).minimum_w` und `maximum_w`: nutzbarer Sockel und aktueller Deckel
+   in W, einschliesslich eigener Nutzer- und Schutzgrenzen.
+- `read(now).quantum_w`: Stellraster in W.
+- `read(now).measured.watts` und `measured.updated_ms`: aktuelle Leistung
+   in W und Zeitpunkt der echten Messung in Millisekunden seit Geraetestart.
+   Ein Abfragen des Ports erneuert diesen Zeitstempel nicht.
+- `read(now).enabled`, `fresh`, `settled`, `confirmed_w` und `issued_w`:
+   Teilnahme, Messqualitaet, Umsetzung und zuletzt ausgegebene Obergrenze.
+- `apply(watts)`: aktive Leistungsobergrenze setzen; 0 W ist keine Aufhebung.
+- `clear()`: Budgetobergrenze aufheben und geraeteeigene Normalregelung
+   wiederherstellen, ohne eine temporaere manuelle Vorgabe zu veraendern.
+
+Dies ist ein typisierter interner Vertrag, kein neuer MQTT- oder REST-Endpunkt.
+Die einheitlichen Diagnosepfade stehen unter `Budget-Details.consumers[]`:
+`name`, `priority`, `minimum`, `maximum`, `quantum`, `measured`,
+`measurement_updated_ms`, `fresh`, `settled`, `issued`, `share` und `feedback`.
+Ein ungueltiger oder alter Messwert wird nicht als 0 W ausgegeben;
+`measured` fehlt dann in der Anzeige-Diagnose.
+
+Der Verteiler kennt keine Protokolle, Messquellen, Phasenstroeme oder
+Geraetetypen. Er prueft fuer alle Teilnehmer dieselben Gueltigkeits- und
+Zeitstempelregeln und verteilt das gemeinsame Eingangsbudget. Das Geraet
+entscheidet, wie sein Messwert entsteht und ob strengere Frische- oder
+Schutzbedingungen verletzt sind. Unvollstaendige Registrierung, doppelte
+Identitaeten und zu viele Ports sperren die Verteilung statt Teilnehmer
+unbemerkt aus der Leistungsbilanz zu entfernen.
+
+DI1 und Simulation verwenden den persistenten Slider
+`§14a Gesamtbudget DI1 und Simulation` als gemeinsames Eingangslimit, nicht
+als Einzelgeraetelimit. Einstellbereich: 0 bis 30000 W in 10-W-Schritten.
+Der Default 7560 W ist der Standard-Testfall fuer zwei SteuVE; fuer den
+echten DI1-Betrieb muss der Wert zur angemeldeten Anlage und den Vorgaben
+des Netzbetreibers passen. Nach BK6-22-300, Anlage 1, Ziffer 4.5.2 ergibt
+der Standardfall mit zwei SteuVE und Gleichzeitigkeitsfaktor 0,8:
+4200 W + 0,8 * 4200 W = 7560 W. Die Addition 2 * 4200 W beschreibt
+dagegen den Standardfall zweier einzeln direkt gesteuerter SteuVE.
+Fuer Waermepumpen/Klimaanlagen ueber 11 kW elektrischer Anschlussleistung
+gelten besondere Berechnungsregeln. Die gemeldeten 11900 W allein
+bestaetigen weder die registrierte Anschlussleistung noch den Anlagenfall.
+7560 W sind kein dauerhaftes Maximum des Hauses und keine bestaetigte
+Freigabe dieser Anlage. Die Mindestbezugsleistung betrifft die gesteuerten
+SteuVE waehrend der Dimmung, nicht den normalen Haushaltsverbrauch.
+Aenderungen wirken bei aktivem lokalem Signal sofort.
+Jedes aktive EEBus-Limit hat absoluten Vorrang vor diesem Slider, auch ein
+hoeheres. Erst ohne aktives EEBus-Limit gilt bei DI1 oder Simulation der
+lokale Sliderwert. Ein ungueltiges aktives EEBus-Limit bleibt fail closed.
+Die EV-Leistungsbegrenzung zeigt waehrenddessen den zugeteilten Anteil
+ohne Slider; Budget-Max ist der explizite Geraetedeckel. Eine manuelle
+Vorgabe ist nur ohne aktive Verteilung bedienbar und nicht persistent.
+Beim Neustart wird keine alte Benutzergrenze wiederhergestellt. Beim Ende
+eines Begrenzungssignals gilt wieder die temporaere Vorgabe, weiterhin
+begrenzt durch Budget-Max und die geraeteeigenen Freigaben.
+Auch Relais, LED und EG-Freigaben werden erst dann zurueckgesetzt.
+Absenkungen werden ohne Hysterese uebernommen. Erhoehungen bei einer
+Umverteilung warten auf die Umsetzung notwendiger Absenkungen.
+Solar-/Speicherschutz und Ladeabbruch-Sperren bleiben aktiv.
+
+### Kompakte Zustandsanzeige
+
+Die lokale Webzeile `Budget-Verteilung` zeigt das gemeinsame Budget mit Quelle
+EEBus, DI1 oder Simulation und Erzeugungszuschlag. Der gemeinsame Balken zeigt
+den gemessenen Verbrauch gegen dieses Budget, nicht die Summe der Einzelcaps.
+Darunter stehen die Verbraucher nach Prioritaet mit Istwert / Zuteilung in kW.
+Ihre Balken verwenden den jeweiligen Deckel als Skala: blau markiert die
+Zuteilung, gruen den Verbrauch, rot eine Ueberschreitung.
+
+Rueckmeldung und Zuteilung bleiben getrennt. Der EV-Adapter bezeichnet seine
+Rueckmeldung als `Stellwert`, nicht als physische Bestaetigung. Fehlende oder
+alte Messwerte erscheinen als unbekannt; dann ist auch die Verbrauchssumme
+unbekannt. Getrennte Teilnehmer, ausstehende Stellwerte, statischer Rueckfall
+und Ueberlastsperre sind sichtbar. Ohne Begrenzung steht `Kein Limit aktiv`.
+Ungueltige Anzeigedaten entfernen eine alte Darstellung statt sie fortzuschreiben.
+Die maschinenlesbare Diagnose `Budget-Details` ist lokal verborgen und in
+Home Assistant standardmaessig deaktiviert; der bisherige Statustext bleibt.
+Browserpruefung und Tests verwenden simulierte Daten, keine Live-Steuerbefehle.
+
+### Dynamische Prioritaetsverteilung
+
+`Budget dynamische Freigabe` aktiviert die generische Nachregelung. Der letzte
+Schalterzustand wird nach einem Neustart wiederhergestellt; ohne gespeicherten
+Zustand bleibt die statische Verteilung der Default.
+Jeder Verbraucher darf ungenutzte Leistung **hoeher priorisierter** Verbraucher
+nutzen, ohne deren bestaetigte Obergrenze abzusenken. Gleich oder niedriger
+priorisierte Verbraucher geben dabei kein Budget ab. Minima, Maxima und
+Stellraster kommen aus den jeweiligen Adaptern; es gibt kein universelles
+4200-W-Geraeteminimum im Kern. Alle Netzlimits und Erzeugungs-/Speicher-
+reservierungen bleiben unveraendert wirksam; Erzeugung wird nicht erneut addiert.
+
+Voraussetzungen fuer eine Ausleihe:
+
+- Alle aktiven Adapter melden passende Stellwerte und frische Messungen.
+   EEBus-Adapter brauchen eine passende, aktive Remote-Limitbestaetigung;
+   der Versand allein genuegt nicht. Neue Limits und Wiederverbindungen sperren
+   Erhoehungen bis zur Bestaetigung. Der bisherige Direktversand des vollen
+   CS-Limits bei Wiederverbindung ist durch den gemeinsamen Verteiler ersetzt.
+- Jeder Geraeteport liefert eine gueltige, hoechstens 10 Sekunden alte
+   Leistungsmessung und meldet seine eigenen Qualitaetsbedingungen als
+   `fresh`. Die Ausleihe kennt keine geraetespezifischen Messquellen.
+- Pro ausgeliehenem Verbraucheranteil bleibt die konfigurierte Reserve;
+   `Budget dynamische Reserve` ist persistent und reicht von 0 bis 5000 W
+   in 100-W-Schritten, mit 1000 W als Erststartwert. Die Reserve ist ein
+   vorlaeufiger Inbetriebnahmeparameter, keine bewiesene Lastsprungabsicherung.
+   Sie begrenzt die Ausleihe und ist nicht die Toleranz der Ueberlastpruefung.
+- Verfuegbarer Spielraum besteht zehn Sekunden ununterbrochen.
+   Danach steigt die Freigabe mit hoechstens 200 W/s, ausser beim notwendigen
+   Sprung vom Stillstand auf die jeweilige Mindestleistung. Dynamische Werte
+   werden im Adapterraster abgerundet: EV 100 W, EEBus 1 W. Das lokale
+   4158-W-Lademinimum wird daher mit 4200 W gestartet.
+
+Die aktuelle EG1-Implementierung verwendet den ungeglaetteten Fronius-HP-
+Zaehler mit hoechstens 5 Sekunden Alter. Eine frische MPC-Meldung geht mit
+dem hoeheren Wert ein, ist aber keine zweite zwingende Frischequelle.
+EG2 verwendet MPC mit hoechstens 10 Sekunden Alter. Der lokale EV-Port
+prueft seinen Rohleistungszaehler, alle drei Phasenstroeme und die
+Ladeabbruch-Sperre selbst. Diese Bedingungen sind Implementierungsdetails
+der Geraeteports und stehen nicht in der Verteilroutine.
+
+Beispiel ohne Erzeugungszuschlag: Gesamtbudget 7560 W, EG1-Limit 4200 W,
+EG1-Istleistung 600 W und Reserve 1000 W ergeben 5960 W rechnerisches
+EV-Budget. Nach Anlauf/Rampe sind davon 5900 W als 100-W-Stufe nutzbar,
+sofern EV-Max und Nutzerwunsch dies erlauben. Ein EV-Max von 4200 W bleibt
+4200 W: Der Regler veraendert keine Betreibergrenzen.
+
+Steigt der Verbrauch, werden Absenkungen im naechsten Regeldurchlauf ohne
+Hysterese und vor Erhoehungen ausgegeben. Alte Messwerte fuehren
+zur statischen Cap-Reservierung, nicht zur Weiterverwendung niedriger alter
+Verbrauchswerte. Ein zuvor gesteuerter, jetzt getrennter Teilnehmer wird nicht
+als freie Kapazitaet gewertet; die Zuteilungen fallen auf 0 W. Beobachteter
+Gesamtverbrauch ueber dem Budget oder Verbrauch eines Teilnehmers mehr als
+100 W ueber seinem ausgegebenen Sollwert verriegeln die Zuteilungen auf 0 W.
+Diese feste Messtoleranz ist unabhaengig von der dynamischen Reserve und
+verhindert, dass kleine Standby-Verbraeuche bei Reserve 0 W eine Sperre
+ausloesen. Sie erweitert weder das Gesamtbudget noch die Zuteilungen und
+ist keine nachgewiesene Messfehler- oder Lastsprungabsicherung.
+EEBus sendet dabei ein explizites aktives Null-Limit, keine Limitfreigabe.
+Dessen Annahme durch Bosch ist nicht nachgewiesen; eine Null-Zuteilung beweist
+keinen physischen Stopp. Ruecksetzung erfolgt durch
+Aus-/Einschalten der Dynamik oder das Ende des Begrenzungszyklus.
+
+**Abnahmegrenze:** Dies ist ein reaktiver, host-getesteter Regler, keine
+Garantie fuer eine zu jedem Zeitpunkt eingehaltene Summengrenze. EG1 kann
+bis zum unveraenderten Cap hochspringen, bevor Messung und Wallbox reagieren;
+die Summe der individuellen Caps kann im dynamischen Modus ueber dem
+gemeinsamen Budget liegen. Sensorabdeckung, Messlatenz, Reserve, wirkliche
+Wallbox-Reaktionszeit sowie Lastsprung-/Ausfalltests muessen vor Freigabe des
+realen DI1-Betriebs geprueft werden. Der Xemex-Stellweg besitzt keine separate
+Command-ACK; Frische allein beweist keine erfolgreiche Umsetzung. Ein harter
+Summengrenznachweis braucht passende Stellgarantien oder eine unabhaengige
+Begrenzung. Die neue Betriebsart ist deshalb nicht automatisch eingeschaltet.
+
+Nach LPC-Schreibbefehlen wird der Remote-Zustand explizit zurueckgelesen.
+Die SPINE-Schreibantwort wird separat protokolliert, insbesondere deren
+Fehlernummer und Beschreibung bei einer Ablehnung durch das entfernte Geraet.
+Ein Duration-Loeschfilter wird nur angefordert, wenn der gecachte Zustand
+eine Zeitdauer enthaelt oder noch unbekannt ist. Bestaetigt die Ruecklesung
+bereits eine fehlende Zeitdauer, erfolgt der Schreibbefehl ohne diesen
+unnoetigen Loeschfilter. SPINE-Fehler 8 bezeichnet eine nicht unterstuetzte
+Restricted-Function-Exchange-Kombination; die Annahme der korrigierten
+Nachricht muss am entfernten Geraet bestaetigt werden.
+Nur eine passende Aktiv-/Inaktivmeldung und bei aktivem Limit der gesendete
+Wattwert beenden den Retry. Der lokale Versand allein bestaetigt keine
+Freigabe; ein unveraenderter Zustand muss keine neue Notification ausloesen.
+Die Liveprobe vom 05.11.2026 mit Firmware-Build 13:54:15 bestaetigt den
+unveraenderten Versand von 3360 W ohne Hochsetzung auf 4200 W und ohne
+Duration-Loeschfilter. Bosch lehnt dieses aktive Limit weiterhin mit
+SPINE-Fehler 7 (Write failed) ab; die Ruecklesung bleibt 99999 W, inaktiv.
+Das anschliessende Loeschen wurde angenommen und als inaktiv bestaetigt.
+Die Simulation wurde danach wieder ausgeschaltet. Eine wirksame aktive
+Bosch-Begrenzung war damit zu diesem Zeitpunkt nicht nachgewiesen.
+
+Die Gegenproben vom 06.11.2026 mit Firmware-Build 14:39:33 vom Vortag
+grenzen die Ursache ein: Bosch nimmt 4200 W an und bestaetigt exakt diesen
+Wert mit `isLimitActive=true`; 4000 W und 3300 W werden mit Fehler 7 abgelehnt.
+Die gemeldete Nennhoechstleistung betraegt 11900 W, der Failsafe-Wert 4200 W.
+Ein Failsafe-Test mit lokalem Sollwert 0 W bestaetigte keine entsprechende
+Aenderung am entfernten Geraet. Der spaetere verifizierte Gegentest mit
+Firmware-Build 06.11.2026 11:43:53 zeigt: Failsafe 4200 W / 7200 s wird
+remote bestaetigt; die Aenderung auf 0 W / 7200 s wird mit SPINE-Fehler 7
+abgelehnt. Nach Wiederherstellung wurden 4200 W / 7200 s erneut bestaetigt.
+Die Failsafe-Konfiguration gilt im Adapter erst nach expliziter Ruecklesung
+beider passenden Werte als bestaetigt, nicht bereits nach lokalem Versand.
+Daraus folgt keine technische
+WP-Mindestleistung und auch kein Nachweis einer allgemeinen LPC-Untergrenze.
+Der Betreiber hat deshalb den EG1-Budget-Sockel auf den bestaetigt
+akzeptierten Anteil von 4200 W gesetzt; Prioritaet 1 und Deckel 4200 W
+bleiben unveraendert. Bei 7560 W Gesamtbudget weist der Verteiler Bosch
+4200 W und der Wallbox 0 W zu, statt ein nicht durchsetzbares Bosch-Limit
+von 3360 W einzuplanen. Aktive 4200 W wurden erneut remote bestaetigt;
+anschliessend wurde die Simulation ausgeschaltet und die Freigabe bestaetigt.
+Die Abschlussprobe um 11:49:44 mit dem neuen Build bestaetigt ebenfalls
+aktive 4200 W und anschliessend die Aufhebung. Nicht verbundene EG-Instanzen
+werden beim Aufheben nicht mehr aufgerufen; die bisherige EG2-Warnung
+entstand aus dem gemeinsamen Freigabeskript, nicht aus einem EG1-Schreibziel.
+Das ist eine validierte Betriebseinstellung fuer diesen Bosch-Pfad,
+keine Garantie fuer beliebige kleinere Gesamtbudgets oder einen physischen
+Stopp bei einer EG-Zuteilung von 0 W; siehe den offenen Adapterkonflikt unten.
+Hosttests ersetzen weder die physische DI1-Abnahme noch eine Messung der
+tatsaechlichen Wallboxleistung im Dimmzustand.
 
 Noch nicht vollständig umgesetzt sind:
 
 - explizite Quantisierung auf zulässige ganzzahlige Ladestromstufen,
 - erzwungenes Neusenden nach 60 Sekunden unabhängig von der 100-W-Hysterese,
-- Closed-Loop-Prüfung anhand der gemessenen netzwirksamen SteuVE-Leistung,
+- Hardware-verifizierte Closed-Loop-Prüfung samt Lastsprung- und Ausfallabnahme,
 - strukturierte Diagnose ungueltiger Betreiberparameter im Geraeteadapter.
 
 Die fuer den Erzeugungszuschlag verwendeten Leistungswerte tragen echte
@@ -86,10 +340,14 @@ Der bestehende Verteiler ist damit eine funktionsfähige erste Stufe, aber
 noch kein vollständig verifizierter Compliance-Regelkreis.
 
 **Offener Adapterkonflikt:** Bei EG-Zuteilung 0 W sendet die Lambda 1 W,
-weil `set_limit(0)` das Limit loescht. Der Geraeteadapter kann diesen positiven
-Wert durch `min_limit_w` wieder auf 4200 W anheben. Rechnerisch atomare
-Sockel garantieren deshalb noch keinen physischen Stopp bei Budgetmangel.
-Auch zu kleine positive Sockel sind gegen den Geraetemindestwert zu validieren.
+weil `set_limit(0)` das Limit loescht. Die bisherige pauschale
+4200-W-Untergrenze des Geraeteadapters war keine nachgewiesene technische
+Mindestleistung von EG1 und ist entfernt: `min_limit_w` ist standardmaessig
+0 (keine Hochsetzung), auch die Auswahl Waermepumpe setzt keine Untergrenze.
+Ein zugeteilter Anteil von beispielsweise 3360 W wird unveraendert gesendet.
+Rechnerisch atomare Sockel garantieren noch keinen physischen Stopp bei
+Budgetmangel. Explizit gesetzte Geraetemindestwerte sind weiterhin in der
+Budgetplanung zu beruecksichtigen.
 Dies bleibt Teil von BD-22/BD-33 und der Hardwareabnahme; keine nachgewiesene
 Budgettreue aus der Statusanzeige ableiten.
 
@@ -115,9 +373,13 @@ Berechnung und vorlaeufige Annahmen:
 
 - `Charge EV with solar limit` wirkt nur zusammen mit eingeschaltetem
    `Charge EV with solar support only`: Nach PV-Freigabe wird die angeforderte
-   Leistung auf das gemeinsame stabile Xemex-Minimum 5544 W (8 A bei der
+   Leistung auf das gemeinsame Xemex-Sollwertminimum 4158 W (6 A bei der
    verwendeten 693-W/A-Umrechnung) begrenzt. Nutzerwunsch und §14a-Limit werden
    niemals angehoben; unterhalb des Minimums bleibt die bestehende Ladepause.
+   Firmwarestand 2026-11-04, Build `23:04:44`: OTA bestaetigt, separate
+   Regelguete-Abnahme erforderlich. Im damaligen Stand stoppten DI1 und
+   Simulation die Wallbox; EEBus-Budgets unter 5544 W blieben auf AUS. Der
+   direkte Hardwaretest mit 6 A nutzte die interne Wallbox-Grenze, nicht Xemex.
    Ausgeschaltet bleibt die normale Leistung aus Nutzerwunsch/§14a verfuegbar,
    nicht zwingend die Nennleistung der Wallbox. PV-Pause, Storage-Schutz und
    Ladeabbruch-Verriegelung bleiben vorrangig. Bei qualifizierter
@@ -369,7 +631,7 @@ Verbleibende Hardware-Abnahme:
     und ungenutztes EV-Budget neu verteilen; Aufhebung eines CS-Limits darf
     keine PV-Pause aufheben. Abschliessend Hardware-Abnahme aller Kombinationen.
 
-Bei aktivem Limit berechnet die Verteilung alle 30 s und bei expliziten
+Bei aktivem Limit berechnet die Verteilung jede Sekunde und bei expliziten
 Aufrufen von `distribute_budget` folgenden Kern (`solar_grid_budget`):
 
 ```
@@ -395,7 +657,7 @@ Der Betreiber konfiguriert **pro Gerät drei Werte** in der ESPHome-UI
 | Parameter | Bedeutung | Beispiel WP | Beispiel Wallbox | Beispiel EV (Fronius) |
 |---|---|---|---|---|
 | **Priorität** (1 = höchste) | Reihenfolge bei Knappheit | 1 | 3 | 2 |
-| **Sockel** (optional) | atomare technische/komfortbezogene Zuteilung; reicht das Budget nicht vollständig, erhält das Gerät rechnerisch 0 | 4200 W¹ | 0 W | 5544 W (lokaler 8-A-Ladepfad) |
+| **Sockel** (optional) | atomare technische/komfortbezogene Zuteilung; reicht das Budget nicht vollständig, erhält das Gerät rechnerisch 0 | 4200 W¹ | 0 W | 4158 W (6-A-Sollwertminimum, Hardware-Abnahme offen) |
 | **P_max** | Deckel, mehr wird nie zugeteilt | 9000 W | 11000 W | 11000 W |
 
 ¹ Der K40RF-Hardwaretest vom 20.07.2026 bestaetigt die Grenze: 4.200 W wurden
@@ -415,8 +677,9 @@ jeweils ohne ACK. Der im Component als `min_limit_w` hinterlegte Sockel von
 3. Runde 2 (Rest): Verteile das Restbudget in Prioritätsreihenfolge
    bis P_max je Gerät.
 4. Geplant (BD-23): Wallbox/EV auf tatsaechlich unterstuetzte Ladestrom-Stufen
-   abrunden. Der lokale Xemex-Pfad benoetigt mindestens 8 A beziehungsweise
-   5544 W; ein allgemeiner 6-A-Sockel ist hier kein stabiler Betriebspunkt.
+   abrunden. Das lokale Sollwertminimum liegt seit 2026-11-04 bei 6 A
+   beziehungsweise 4158 W. Die Xemex-Regelguete an dieser Grenze muss
+   noch separat abgenommen werden; der direkte Wallbox-Test reicht nicht aus.
 5. Anwenden:  EG1.set_limit(share_WP)
               EG2.set_limit(share_Wallbox)
               EV-Leistungsbegrenzungs-Slider = share_EV
@@ -547,12 +810,12 @@ Messwerten nachvollziehbar; offene Abweichungen sind im TODO erfasst.
 
 VNB dimmt auf 4200 W, PV liefert rechnerisch 3000 W AC, der unsteuerbare
 Hausverbrauch betraegt 1000 W und die Batterie ist idle. Beispielparameter:
-WP-Sockel 4200 W, WP-Deckel mindestens 5800 W, EV-Sockel 5544 W:
+WP-Sockel 4200 W, WP-Deckel mindestens 5800 W, EV-Sockel 4158 W:
 
 ```
 PV-Überschuss = max(0, 3000 - 1000) = 2000 W
 Budget = 4200 + 0.8 × 2000 = 5800 W
-Runde 1: WP 4200 (Prio 1) → Rest 1600; EV 0 (Sockel 5544 passt nicht);
+Runde 1: WP 4200 (Prio 1) → Rest 1600; EV 0 (Sockel 4158 passt nicht);
          Wallbox 0 (Prio 3, Sockel 0)
 Runde 2: WP +1600 → 5800 W; Rest 0 W
 Rechnerisches Ergebnis: WP 5800 | EV 0 | WB 0.

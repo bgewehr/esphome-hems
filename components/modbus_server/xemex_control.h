@@ -10,29 +10,58 @@ namespace modbus_server {
 
 constexpr uint32_t XEMEX_METER_TTL_MS = 5000;
 constexpr float XEMEX_FAILSAFE_CURRENT = 80.0f;
-constexpr float XEMEX_MIN_CHARGE_POWER = 8.0f * 693.0f;
+// 3-phasige Mindestleistung: 6 A x 693 W/A (3 x 231 V). Darunter 1-phasig.
+constexpr float XEMEX_MIN_CHARGE_POWER = 6.0f * 693.0f;
+// 1-phasige Grenzen: 6..16 A auf L1 (231 V). Unter 1386 W ist nur AUS moeglich.
+constexpr float XEMEX_MIN_CHARGE_POWER_1P = 6.0f * 231.0f;
+constexpr float XEMEX_MAX_CHARGE_POWER_1P = 16.0f * 231.0f;
+// Addon, das einer Phase jeden Headroom nimmt (50 A Limit - 47.4 < 6 A Minimum).
+constexpr float XEMEX_PINNED_ADDON = 47.4f;
+// Proportionalverstaerkung der CSMB-Daempfung. Historie: 0,5 schwang bei der
+// alten 60-s-Auswertung der Wallbox; 0,2 war dafuer stabil. Seit
+// smart.external.limit.update.interval = 15 s (2026-12-05) ist 0,35 zulaessig.
+constexpr float XEMEX_CONTROL_GAIN = 0.35f;
+// Mindesthaltezeit vor einer Rueckschaltung 1 -> 3 Phasen (Schuetzschonung).
+constexpr uint32_t XEMEX_PHASE_HOLD_MS = 120000;
+
+enum class XemexPhaseMode : uint8_t { STOP, SINGLE, TRIPLE };
 
 inline bool xemex_fresh(uint32_t now, uint32_t updated) {
   return updated != 0 && now - updated <= XEMEX_METER_TTL_MS;
 }
 
-inline float xemex_addon(float watts) {
-  if (!std::isfinite(watts) || watts < XEMEX_MIN_CHARGE_POWER)
-    return 47.4f;
-  if (watts >= 11400.0f)
-    return 1.0f;
-  return 50.0f - watts / 693.0f - 2.6f - 2.40f;
+inline XemexPhaseMode xemex_phase_mode(float watts) {
+  if (!std::isfinite(watts) || watts < XEMEX_MIN_CHARGE_POWER_1P)
+    return XemexPhaseMode::STOP;
+  return watts < XEMEX_MIN_CHARGE_POWER ? XemexPhaseMode::SINGLE : XemexPhaseMode::TRIPLE;
 }
 
-inline float xemex_limit(float user, float requested, bool budget_active, float budget, bool forced_stop) {
-  if (forced_stop)
-    return 0.0f;
+inline std::array<float, 3> xemex_addons(float watts, float feedforward = 2.40f) {
+  switch (xemex_phase_mode(watts)) {
+    case XemexPhaseMode::SINGLE:
+      // L1 bekommt das Budget fuer die Zielleistung, L2/L3 werden gesperrt,
+      // damit der Wallbox-Scheduler auf 1-phasiges Laden wechselt.
+      return {50.0f - watts / 231.0f - 2.6f - feedforward, XEMEX_PINNED_ADDON, XEMEX_PINNED_ADDON};
+    case XemexPhaseMode::TRIPLE: {
+      if (watts >= 11400.0f)
+        return {1.0f, 1.0f, 1.0f};
+      const float addon = 50.0f - watts / 693.0f - 2.6f - feedforward;
+      return {addon, addon, addon};
+    }
+    default:
+      return {XEMEX_PINNED_ADDON, XEMEX_PINNED_ADDON, XEMEX_PINNED_ADDON};
+  }
+}
+
+inline float xemex_limit(float user, float requested, bool budget_active, float budget, bool grid_input_active,
+                         bool simulation_active = false) {
   if (!std::isfinite(user) || !std::isfinite(requested) || user < 0 || user > 11500 ||
       requested < 0 || requested > 11500)
     return NAN;
-  if (budget_active && (!std::isfinite(budget) || budget < 0))
+  const bool limited = budget_active || grid_input_active || simulation_active;
+  if (limited && (!std::isfinite(budget) || budget < 0))
     return 0.0f;
-  return budget_active ? std::min({user, requested, budget}) : std::min(user, requested);
+  return limited ? std::min({user, requested, budget}) : std::min(user, requested);
 }
 
 struct XemexReading {
@@ -53,20 +82,109 @@ struct XemexReading {
   }
 };
 
-inline std::array<float, 3> xemex_report(float watts, const XemexReading &reading, uint32_t now) {
+inline std::array<float, 3> xemex_report(float watts, const XemexReading &reading, uint32_t now,
+                                       float feedforward = 2.40f) {
   std::array<float, 3> report{};
-  if (!reading.fresh(now) || !std::isfinite(watts) || watts < 0.0f || watts > 11500.0f) {
+  if (!reading.fresh(now) || !std::isfinite(watts) || watts < 0.0f || watts > 11500.0f ||
+      !std::isfinite(feedforward) || feedforward < -2.0f || feedforward > 4.0f) {
     report.fill(XEMEX_FAILSAFE_CURRENT);
     return report;
   }
-  const float addon = xemex_addon(watts);
+  const XemexPhaseMode mode = xemex_phase_mode(watts);
+  const auto addons = xemex_addons(watts, feedforward);
+  const bool damped = mode != XemexPhaseMode::STOP && watts < 11400.0f && std::abs(reading.power) >= 500.0f;
   for (size_t phase = 0; phase < report.size(); ++phase) {
-    const float direct = reading.current[phase] + addon;
-    report[phase] = addon <= 1.0f || addon >= 47.3f || std::abs(reading.power) < 5000.0f
-                        ? direct : 47.4f + (direct - 47.4f) * 0.2f;
+    const float direct = reading.current[phase] + addons[phase];
+    // Gesperrte Phasen (1-phasiger Betrieb) werden hart gemeldet, nicht gedaempft.
+    const bool pinned = mode == XemexPhaseMode::SINGLE && phase > 0;
+    report[phase] = damped && !pinned ? 47.4f + (direct - 47.4f) * XEMEX_CONTROL_GAIN : direct;
   }
   return report;
 }
+
+// Haelt eine Rueckschaltung von 1 auf 3 Phasen fuer XEMEX_PHASE_HOLD_MS zurueck
+// (Schuetzschonung, Fahrzeugvertraeglichkeit). Abwaerts (3 -> 1) und Stopps
+// wirken sofort, damit Budget- und Netzvorgaben nie ueberschritten werden.
+class XemexPhaseSelector {
+ public:
+  float step(float watts, uint32_t now) {
+    const XemexPhaseMode wanted = xemex_phase_mode(watts);
+    held_ = false;
+    if (wanted != mode_) {
+      if (wanted == XemexPhaseMode::TRIPLE && mode_ == XemexPhaseMode::SINGLE &&
+          now - changed_at_ < XEMEX_PHASE_HOLD_MS) {
+        held_ = true;
+        return XEMEX_MAX_CHARGE_POWER_1P;
+      }
+      mode_ = wanted;
+      changed_at_ = now;
+    }
+    return watts;
+  }
+
+  XemexPhaseMode mode() const { return mode_; }
+  bool held() const { return held_; }
+
+ private:
+  XemexPhaseMode mode_{XemexPhaseMode::STOP};
+  bool held_{false};
+  uint32_t changed_at_{0};
+};
+
+class XemexPowerTrim {
+ public:
+  float step(float watts, const XemexReading &reading, uint32_t now) {
+    if (!reading.fresh(now) || !std::isfinite(watts) || watts < 0.0f || watts > 11500.0f) {
+      *this = XemexPowerTrim{};
+      return feedforward_;
+    }
+    if (!active_ || watts != target_ || now - last_step_ > XEMEX_METER_TTL_MS) {
+      *this = XemexPowerTrim{};
+      active_ = true;
+      target_ = watts;
+      adjusted_at_ = now;
+    }
+    last_step_ = now;
+    if (watts < XEMEX_MIN_CHARGE_POWER_1P || watts >= 11400.0f || reading.power < 500.0f) {
+      adjusted_at_ = now;
+      sum_ = 0.0f;
+      count_ = 0;
+      return feedforward_;
+    }
+    const uint32_t interval = adjusted_ ? 30000 : 60000;
+    if (now - adjusted_at_ < interval - 15000)
+      return feedforward_;
+    if (reading.power_updated != sampled_at_) {
+      sampled_at_ = reading.power_updated;
+      sum_ += reading.power;
+      ++count_;
+    }
+    if (now - adjusted_at_ < interval || count_ < 5)
+      return feedforward_;
+    const float average = sum_ / count_;
+    if (average > watts || average < watts - 200.0f) {
+      const float watts_per_amp = xemex_phase_mode(watts) == XemexPhaseMode::SINGLE ? 231.0f : 693.0f;
+      const float correction = std::clamp((watts - 100.0f - average) / watts_per_amp * 0.5f, -0.5f, 0.25f);
+      feedforward_ = std::clamp(feedforward_ + correction, -2.0f, 4.0f);
+    }
+    adjusted_ = true;
+    adjusted_at_ = now;
+    sum_ = 0.0f;
+    count_ = 0;
+    return feedforward_;
+  }
+
+ private:
+  float feedforward_{2.40f};
+  float target_{0.0f};
+  float sum_{0.0f};
+  uint32_t last_step_{0};
+  uint32_t adjusted_at_{0};
+  uint32_t sampled_at_{0};
+  uint32_t count_{0};
+  bool active_{false};
+  bool adjusted_{false};
+};
 
 class XemexChargeGuard {
  public:
@@ -96,7 +214,7 @@ class XemexChargeGuard {
       status = "Gesperrt: wiederholte Ladeabbrueche";
       return 0;
     }
-    if (requested < XEMEX_MIN_CHARGE_POWER) {
+    if (requested < XEMEX_MIN_CHARGE_POWER_1P) {
       reset_observation_();
       if (peak < 1.0f) {
         stopping_ = false;
@@ -120,7 +238,7 @@ class XemexChargeGuard {
       starting_ = true;
       start_at_ = now;
     }
-    if (peak >= 6.5f) {
+    if (peak >= 5.0f) {
       if (!high_) {
         high_ = true;
         high_at_ = now;

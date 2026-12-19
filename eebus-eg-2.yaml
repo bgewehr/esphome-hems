@@ -2,6 +2,41 @@
 # Requires: hems_cs (from eebus-cs.yaml)
 # Exports:  hems_eg2, eg2_device_type, sg_eebus_eg2
 
+globals:
+  - id: budget_last_eg2
+    type: float
+    initial_value: '-1.0f'
+  - id: eg2_budget_device
+    type: esphome::power_distribution::ConsumerDevice
+
+esphome:
+  on_boot:
+    - priority: 700.0
+      then:
+        - lambda: |-
+            id(eg2_budget_device) = {"EG2", [](uint32_t now) {
+              using esphome::power_distribution::Consumer;
+              const esphome::power_distribution::SolarSample measured{
+                  id(hems_eg2).current_power_w(), id(hems_eg2).current_power_updated_ms()};
+              return Consumer{id(eg2_budget_prio).state, id(eg2_budget_min).state,
+                  id(eg2_budget_max).state, 1.0f, measured,
+                  id(hems_eg2).active_limit_w(), id(budget_last_eg2),
+                  id(hems_eg2).is_connected() && !id(hems_eg2).remote_ski().empty(),
+                  id(hems_eg2).active_limit_confirmed(),
+                  id(hems_eg2).mpc_connected() && measured.valid(now)};
+            }, [](float watts) {
+              if (!id(hems_eg2).is_connected()) return;
+              if (id(budget_last_eg2) < 0.0f || std::abs(watts - id(budget_last_eg2)) >= 1.0f) {
+                id(hems_eg2).set_active_limit(watts);
+                id(budget_last_eg2) = watts;
+              }
+            }, []() {
+              id(budget_last_eg2) = -1.0f;
+              if (id(hems_eg2).is_connected()) id(hems_eg2).clear_limit();
+            }};
+            if (!id(budget_devices).add(&id(eg2_budget_device)))
+              ESP_LOGE("budget_device", "EG2 registration failed");
+
 web_server:
   sorting_groups:
     - id: sg_eebus_eg2
@@ -22,12 +57,10 @@ select:
     options:
       - "Wärmepumpe"
       - "Wallbox"
+      - "Klimaanlage"
     initial_option: "Wärmepumpe"
     restore_value: true
     optimistic: true
-    on_value:
-      # WP silently ignores limits below 4200 W; a wallbox accepts any value.
-      - lambda: "id(hems_eg2).set_min_limit_w(x == \"Wärmepumpe\" ? 4200.0f : 0.0f);"
 
 # CS-Limits erreichen EG2 über die Budget-Verteilung (budget-distributor.yaml),
 # nicht mehr als Direktweiterleitung des vollen Limits.
@@ -46,16 +79,14 @@ eebus_eg:
       - lambda: |-
           ESP_LOGI("eebus", "EEBus EG2 (%s) connected — native power limiting active",
                    id(eg2_device_type).current_option().c_str());
-          if (id(hems_cs).is_limit_active()) {
-            float lim = id(hems_cs).current_limit_w();
-            ESP_LOGW("eebus", "EG2 reconnect: re-applying active LPC limit %.0f W", lim);
-            id(hems_eg2).set_limit(lim);
-          }
+          id(budget_last_eg2) = -1.0f;
+      - script.execute: update_grid_limit
 
     on_eg_disconnected:
       - lambda: |-
           ESP_LOGI("eebus", "EEBus EG2 (%s) disconnected — relay fallback available",
                    id(eg2_device_type).current_option().c_str());
+      - script.execute: distribute_budget
 
 sensor:
   # --- EG2 (sg_eebus_eg2, weights 1-2) ---

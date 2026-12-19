@@ -1,4 +1,6 @@
 #include "components/power_distribution/solar_policy.h"
+#include "components/power_distribution/priority_allocator.h"
+#include "components/power_distribution/consumer_device.h"
 #include "components/modbus_server/xemex_control.h"
 #include "components/modbustcp/sunspec.h"
 
@@ -14,9 +16,48 @@ void require(bool condition, const char *message) {
   std::exit(EXIT_FAILURE);
 }
 
+void grid_limits() {
+        for (const bool eebus : {false, true}) {
+                for (const bool di1 : {false, true}) {
+                        for (const bool simulation : {false, true}) {
+                                for (const float watts : {0.0f, 3000.0f, 4200.0f, 8000.0f}) {
+                                        const auto result = grid_limit(eebus, watts, di1, simulation);
+                                        require(result.active == (eebus || di1 || simulation), "any remaining signal keeps the grid limit active");
+                                        if (!result.active) {
+                                                require(std::isnan(result.watts), "no signal means no grid ceiling");
+                                                continue;
+                                        }
+                                        const float expected = eebus ? watts : 4200.0f;
+                                        require(result.watts == expected, "active EEBus ceiling overrides all local signals");
+                                }
+                        }
+                }
+        }
+        for (const float invalid : {NAN, INFINITY, -1.0f, 100001.0f}) {
+                require(std::isnan(grid_limit(true, invalid, true, true).watts), "invalid active EEBus ceiling stays fail closed");
+                require(grid_limit(false, invalid, true, false).watts == 4200, "inactive EEBus value cannot affect DI1");
+                require(std::isnan(grid_limit(false, 0, true, false, invalid).watts), "invalid active local budget fails closed");
+                require(grid_limit(true, 8000, true, true, invalid).watts == 8000, "active EEBus ignores invalid local budget");
+        }
+        for (const bool di1 : {false, true}) {
+                for (const bool simulation : {false, true}) {
+                        for (const float local : {0.0f, 4200.0f, 7560.0f, 10500.0f}) {
+                                for (const float remote : {0.0f, 3000.0f, 12000.0f}) {
+                                        require(grid_limit(true, remote, di1, simulation, local).watts == remote,
+                                                "every active EEBus limit takes priority, higher or lower");
+                                }
+                                const auto fallback = grid_limit(false, NAN, di1, simulation, local);
+                                require(fallback.active == (di1 || simulation), "local fallback needs an active local signal");
+                                require(di1 || simulation ? fallback.watts == local : std::isnan(fallback.watts),
+                                        "DI1 and simulation use the configured shared budget after EEBus clears");
+                        }
+                }
+        }
+}
+
 SolarInputs readings(uint32_t now, float pv = 6000, float loads = 1000,
                      float charge = 0, float capacity = NAN) {
-        return {{pv, now}, {pv, now}, {loads, now}, {charge, now}, {capacity, now}};
+        return {{pv, now}, {pv, now}, {loads, now}, {charge, now}, {capacity, now}, {}, 0};
 }
 
 SolarDecision advance(SolarPolicy &policy, SolarOptions options, uint32_t start,
@@ -29,7 +70,321 @@ SolarDecision advance(SolarPolicy &policy, SolarOptions options, uint32_t start,
   return result;
 }
 
+void device_contract() {
+        ConsumerDevices<4> devices;
+        std::array<ConsumerDevice, 4> ports;
+        std::array<float, 4> applied{{-1, -1, -1, -1}};
+        std::array<bool, 4> cleared{};
+        const std::array<const char *, 4> names{{"load-a", "load-b", "load-c", "load-d"}};
+        for (size_t index = 0; index < ports.size(); ++index) {
+                ports[index] = {names[index], [index](uint32_t now) {
+                        return Consumer{float(index + 1), 0, 2000, 1, {float(index * 100), now},
+                                                                                        0, 0, true, true, true};
+                }, [&, index](float watts) { applied[index] = watts; },
+                         [&, index]() { cleared[index] = true; }};
+                require(devices.add(&ports[index]), "every device registers the same contract");
+        }
+        require(devices.complete(), "all required device ports are registered");
+        require(devices.add(&ports[0]), "registering the same port again is idempotent");
+        const auto snapshot = devices.snapshot(1234);
+        PriorityAllocator<4> allocator;
+        std::array<Consumer, 4> inputs;
+        for (size_t index = 0; index < snapshot.size(); ++index) {
+                inputs[index] = snapshot[index].input;
+                require(inputs[index].measured.updated_ms == 1234 && inputs[index].priority == index + 1,
+                                                "the common read path preserves device measurements and priorities");
+        }
+        const auto shares = allocator.step(3500, inputs, false, 1000, 1234);
+        for (size_t index = 0; index < snapshot.size(); ++index) snapshot[index].apply(shares[index]);
+        require(applied[0] == 2000 && applied[1] == 1500 && applied[2] == 0 && applied[3] == 0,
+                                        "the common control path dispatches generic priority shares");
+        devices.clear();
+        for (const bool value : cleared) require(value, "clearing a limit uses every device's common clear path");
+
+        ConsumerDevices<4> incomplete;
+        require(incomplete.add(&ports[0]) && !incomplete.complete(), "missing ports are not silently ignored");
+        const auto missing = incomplete.snapshot(1234);
+        for (size_t index = 0; index < inputs.size(); ++index) inputs[index] = missing[index].input;
+        const auto blocked = allocator.step(3500, inputs, false, 1000, 1234);
+        for (const float watts : blocked) require(watts == 0, "an incomplete device contract fails closed");
+        ConsumerDevice extra{"load-extra", ports[0].read, ports[0].apply, ports[0].clear};
+        require(!devices.add(&extra) && !devices.complete(), "registration overflow invalidates the registry");
+        ConsumerDevices<4> duplicate;
+        require(duplicate.add(&ports[0]), "first unique device identity is accepted");
+        extra.name = ports[0].name;
+        require(!duplicate.add(&extra), "distinct devices cannot share the same identity");
+}
+
+void unique_priorities() {
+  PriorityAllocator<4> allocator;
+  std::array<Consumer, 4> consumers{{
+      {1, 4200, 4200, 1, {400, 1000}, 4200, 4200, true, true, true},
+      {2, 4200, 11500, 100, {6, 1000}, 0, 0, true, true, true},
+      {3, 0, 4200, 1, {}, NAN, -1, false, false, false},
+      {4, 0, 4200, 1, {}, NAN, -1, false, false, false},
+  }};
+  std::array<float, 4> shares{};
+  for (uint32_t now = 1000; now <= 22000; now += 1000) {
+    for (auto &consumer : consumers) consumer.measured.updated_ms = now;
+    shares = allocator.step(7560, consumers, true, 1000, now);
+    for (size_t index = 0; index < consumers.size(); ++index) {
+      if (!consumers[index].enabled) continue;
+      consumers[index].issued_w = shares[index];
+      consumers[index].confirmed_w = shares[index];
+    }
+  }
+  require(shares[1] == 6100 && !allocator.priority_conflict(),
+          "unique priorities permit ordinary dynamic allocation");
+  consumers[1].priority = consumers[0].priority;
+  for (const bool dynamic : {true, false}) {
+    shares = allocator.step(7560, consumers, dynamic, 1000, 23000);
+    require(shares == std::array<float, 4>{} && allocator.priority_conflict() && !allocator.ready(),
+            "duplicate priorities block all shares in both control modes");
+  }
+  consumers[1].priority = 2;
+  for (auto &consumer : consumers) consumer.measured.updated_ms = 24000;
+  shares = allocator.step(7560, consumers, true, 1000, 24000);
+  require(!allocator.priority_conflict() && shares[1] == 0,
+          "correcting a priority conflict restarts borrowing qualification");
+  consumers[3].priority = consumers[2].priority;
+  require(allocator.step(7560, consumers, false, 1000, 25000) == std::array<float, 4>{} &&
+              allocator.priority_conflict(),
+          "disconnected devices also require distinct priorities");
+  consumers[3].priority = 4;
+  consumers[0].measured.watts = 8000;
+  allocator.step(7560, consumers, true, 1000, 25000);
+  require(allocator.fault(), "overload remains a separate sticky fault");
+  consumers[1].priority = 1;
+  allocator.step(7560, consumers, true, 1000, 26000);
+  require(allocator.fault() && allocator.priority_conflict(),
+          "a priority conflict cannot clear an existing overload lock");
+}
+
+void dynamic_reserve_changes() {
+        PriorityAllocator<4> allocator;
+        std::array<Consumer, 4> consumers{{
+                        {1, 4200, 4200, 1, {24, 1000}, 4200, 4200, true, true, true},
+                        {2, 4200, 6700, 100, {6, 1000}, 0, 0, true, true, true},
+                        {3, 0, 4200, 1, {}, NAN, -1, false, false, false},
+                        {4, 0, 4200, 1, {}, NAN, -1, false, false, false},
+        }};
+        auto recalculate = [&](float reserve, uint32_t now) {
+                for (auto &consumer : consumers) consumer.measured.updated_ms = now;
+                const auto shares = allocator.step(7560, consumers, true, reserve, now);
+                for (size_t index = 0; index < consumers.size(); ++index) {
+                        if (!consumers[index].enabled) continue;
+                        consumers[index].issued_w = shares[index];
+                        consumers[index].confirmed_w = shares[index];
+                }
+                return shares;
+        };
+        std::array<float, 4> shares{};
+        for (uint32_t now = 1000; now <= 26000; now += 1000)
+                shares = recalculate(0, now);
+        require(shares[1] == 6700, "dynamic borrowing reaches the configured consumer ceiling");
+        shares = recalculate(0, 27000);
+        require(shares[1] == 6700, "zero reserve preserves an already capped allocation");
+        shares = recalculate(500, 28000);
+        require(shares[1] == 6700, "reserve changes below spare headroom do not change a capped allocation");
+        shares = recalculate(1000, 29000);
+        require(shares[0] == 4200 && shares[1] == 6500,
+                                        "increasing reserve recalculates and immediately reduces borrowed power");
+        shares = recalculate(4000, 30000);
+        require(shares[0] == 4200 && shares[1] == 0,
+                                        "reserve that leaves less than the receiver minimum revokes its allocation");
+}
+
+void metered_allocation() {
+  const auto combined = metered_sample({900, 1000}, {400, 1000}, 1000, 30000, 5000);
+  require(combined.watts == 900 && combined.updated_ms == 1000,
+          "fresh reported power conservatively supplements the circuit meter");
+  require(metered_sample({100, 1000}, {400, 1000}, 1000, 30000, 5000).watts == 400,
+          "reported power cannot undercut the circuit meter");
+  require(!metered_sample({900, 7000}, {400, 1000}, 7000, 30000, 5000).valid(7000),
+          "fresh reports cannot hide a stale required circuit meter");
+  for (const float invalid : {NAN, INFINITY, -1.0f, 30001.0f})
+    require(!metered_sample({900, 1000}, {invalid, 1000}, 1000, 30000, 5000).valid(1000),
+            "invalid circuit readings remain fail closed");
+
+  PriorityAllocator<4> allocator;
+  std::array<Consumer, 4> consumers{{
+      {1, 4200, 4200, 1, {}, 4200, 4200, true, true, true},
+      {2, 4200, 11500, 100, {}, 0, 0, true, true, true},
+          {3, 0, 4200, 1, {}, NAN, -1, false, false, false},
+          {4, 0, 4200, 1, {}, NAN, -1, false, false, false},
+  }};
+  std::array<float, 4> shares{};
+  for (uint32_t now = 1000; now <= 22000; now += 1000) {
+    const uint32_t meter_updated = 1000 + ((now - 1000) / 2000) * 2000;
+    consumers[0].measured = metered_sample({378, 1000}, {400, meter_updated}, now, 30000, 5000);
+    consumers[0].fresh = consumers[0].measured.valid(now);
+    consumers[1].measured = {6, now};
+    shares = allocator.step(7560, consumers, true, 1000, now);
+    for (size_t index = 0; index < consumers.size(); ++index) {
+                        if (!consumers[index].enabled) continue;
+      consumers[index].issued_w = shares[index];
+      consumers[index].confirmed_w = shares[index];
+    }
+  }
+  require(allocator.ready() && shares[1] == 6100,
+          "two-second circuit sampling qualifies borrowing despite absent new MPC reports");
+  consumers[0].measured = metered_sample({378, 28000}, {400, 21000}, 28000, 30000, 5000);
+  consumers[0].fresh = consumers[0].measured.valid(28000);
+  consumers[1].measured = {6, 28000};
+  shares = allocator.step(7560, consumers, true, 1000, 28000);
+  require(!allocator.ready() && shares[1] == 0,
+          "loss of the required circuit meter still revokes borrowed power");
+}
+
 void allocation() {
+        PriorityAllocator<4> allocator;
+        std::array<Consumer, 4> consumers{{
+                        {1, 4200, 4200, 1, {600, 1000}, 4200, 4200, true, true, true},
+                        {2, 4200, 11000, 100, {0, 1000}, 0, 0, true, true, true},
+                        {3, 0, 1000, 1, {0, 1000}, NAN, -1, false, false, false},
+                        {4, 0, 1000, 1, {0, 1000}, NAN, -1, false, false, false},
+        }};
+        auto shares = allocator.step(7560, consumers, false, 1000, 1000);
+        require(shares[0] == 4200 && shares[1] == 0, "generic static allocator preserves atomic priority floors");
+        for (uint32_t now = 1000; now <= 22000; now += 1000) {
+                for (auto &consumer : consumers) consumer.measured.updated_ms = now;
+                shares = allocator.step(7560, consumers, true, 1000, now);
+                for (size_t index = 0; index < consumers.size(); ++index) {
+                        if (!consumers[index].enabled) continue;
+                        consumers[index].confirmed_w = shares[index];
+                        consumers[index].issued_w = shares[index];
+                }
+        }
+        require(shares[0] == 4200 && shares[1] == 5900, "generic lower priority can borrow unused higher priority consumption");
+        std::swap(consumers[0], consumers[1]);
+        allocator.reset();
+        for (uint32_t now = 23000; now <= 45000; now += 1000) {
+                for (auto &consumer : consumers) consumer.measured.updated_ms = now;
+                shares = allocator.step(7560, consumers, true, 1000, now);
+                for (size_t index = 0; index < consumers.size(); ++index) {
+                        if (!consumers[index].enabled) continue;
+                        consumers[index].confirmed_w = shares[index];
+                        consumers[index].issued_w = shares[index];
+                }
+        }
+        require(shares[0] == 5900 && shares[1] == 4200, "consumer registration order and device identity do not determine priority");
+        consumers[1].fresh = false;
+        shares = allocator.step(7560, consumers, true, 1000, 46000);
+        require(shares[0] == 0, "generic stale donor cancels borrowed power");
+        allocator.reset();
+        for (size_t index = 0; index < consumers.size(); ++index) {
+                consumers[index] = Consumer{static_cast<float>(index + 1), index < 3 ? 1000.0f : 600.0f,
+                                index < 3 ? 1000.0f : 8000.0f, 50, {index < 3 ? 100.0f : 0.0f, 1000},
+                                index < 3 ? 1000.0f : 0.0f, index < 3 ? 1000.0f : 0.0f, true, true, true};
+        }
+        for (uint32_t now = 1000; now <= 25000; now += 1000) {
+                for (auto &consumer : consumers) consumer.measured.updated_ms = now;
+                shares = allocator.step(3500, consumers, true, 100, now);
+                for (size_t index = 0; index < consumers.size(); ++index) {
+                        consumers[index].confirmed_w = shares[index];
+                        consumers[index].issued_w = shares[index];
+                }
+        }
+        require(shares[3] == 2900 && shares[0] == 1000 && shares[1] == 1000 && shares[2] == 1000,
+                                        "a fourth generic consumer borrows headroom from all three higher priorities");
+        consumers[0].enabled = false;
+        shares = allocator.step(3500, consumers, true, 100, 26000);
+        require(shares == std::array<float, 4>{}, "a previously controlled consumer cannot disappear from budget accounting");
+        PriorityAllocator<2> transition;
+        std::array<Consumer, 2> pair{{
+                        {1, 0, 6000, 1, {1000, 1000}, 1000, 1000, true, true, true},
+                        {2, 0, 6000, 1, {5000, 1000}, 5000, 5000, true, true, true},
+        }};
+        auto transitional = transition.step(6000, pair, false, 1000, 1000);
+        require(transitional[0] == 1000 && transitional[1] == 0,
+                                        "generic redistribution sends reductions before permitting another increase");
+        pair[1].issued_w = 0;
+        pair[1].settled = false;
+        transitional = transition.step(6000, pair, false, 1000, 2000);
+        require(transitional[0] == 1000, "issuing a reduction does not confirm its application");
+        pair[1].confirmed_w = 0;
+        pair[1].settled = true;
+        transitional = transition.step(6000, pair, false, 1000, 3000);
+        require(transitional[0] == 6000, "confirmed reduction releases budget to higher priority");
+  require(reclaimable_power(4200, {600, 1000}, true, 1000, 1000) == 2600,
+          "unused confirmed power is reclaimable only after reserve");
+  require(reclaimable_power(4200, {600, 1000}, false, 1000, 1000) == 0,
+          "a requested or rejected cap cannot release power");
+  require(reclaimable_power(4200, {600, 1000}, true, 1000, 11001) == 0,
+          "stale consumption releases no power");
+  require(reclaimable_power(4200, {4300, 1000}, true, 1000, 1000) == 0,
+          "a consumer exceeding its cap releases no power");
+  DynamicBudget dynamic;
+        for (const float reserve : {0.0f, 500.0f, 5000.0f}) {
+                dynamic.reset();
+                dynamic.observe(30, 7560, 6, 0, reserve);
+                require(!dynamic.fault(), "standby consumption does not trip a zero allocation at any borrowing reserve");
+                dynamic.observe(100, 7560, 100, 0, reserve);
+                require(!dynamic.fault(), "the fixed per-consumer measurement tolerance includes its boundary");
+                dynamic.observe(101, 7560, 101, 0, reserve);
+                require(dynamic.fault(), "borrowing reserve cannot mask a consumer exceeding the fixed tolerance");
+                dynamic.reset();
+                dynamic.observe(7561, 7560, 6, 0, reserve);
+                require(dynamic.fault(), "per-consumer tolerance never relaxes the common-budget overload check");
+        }
+        dynamic.reset();
+  for (uint32_t now = 1000; now < 11000; now += 1000)
+    require(dynamic.step(0, 5960, 4200, 11000, true, now) == 0,
+            "borrowed power needs ten seconds of continuous headroom");
+  require(dynamic.step(0, 5960, 4200, 11000, true, 11000) == 4200,
+          "charging starts at its minimum after qualification");
+  require(dynamic.step(0, 5960, 4200, 11000, true, 12000) == 4400,
+          "borrowed power can exceed 4200 and increases slowly");
+  require(dynamic.step(0, 4300, 4200, 11000, true, 13000) == 4300,
+          "falling headroom is applied without delayed down-ramp");
+  require(dynamic.step(0, 4100, 4200, 11000, true, 14000) == 0,
+          "insufficient headroom stops charging instead of raising allocation");
+  require(dynamic.step(0, 5960, 4200, 11000, false, 15000) == 0,
+          "loss of confirmation immediately cancels borrowing");
+  dynamic.reset();
+  for (uint32_t now = 1000; now <= 12000; now += 1000)
+    require(dynamic.step(4200, 7000, 4200, 4200, true, now) == 4200,
+            "operator ceiling is never raised by dynamic allocation");
+  require(dynamic.step(0, 7000, 4200, 11000, true, 15001) == 0,
+          "a missed control deadline cancels borrowing");
+  require(dynamic.step(0, NAN, 4200, 11000, true, 16000) == 0,
+          "invalid headroom fails closed");
+  dynamic.reset();
+  const float common = 7560;
+  const float donor_cap = 4200;
+  const float donor_power = 600;
+  const float reserve = 1000;
+  const float available = common - donor_cap +
+      reclaimable_power(donor_cap, {donor_power, 1000}, true, reserve, 1000);
+  for (uint32_t now = 1000; now <= 21000; now += 1000) {
+    const float allocated = dynamic.step(0, available, 4200, 11000, true, now);
+    require(allocated + donor_power + reserve <= common,
+            "borrowed EV allocation plus measured donor and reserve stays within common budget");
+  }
+        require(dynamic.step(0, available, 4200, 11000, true, 22000) == 5960,
+          "unused priority-one power is available beyond 4200 W");
+  require(dynamic.step(0, common - donor_cap, 4200, 11000, false, 23000) == 0,
+          "a stale donor falls back to cap reservation, not its old consumption");
+  dynamic.observe(7600, common, 7000, 5960, reserve);
+  require(dynamic.fault() && dynamic.step(4200, 7000, 4200, 11000, true, 24000) == 0,
+          "observed common-budget overload stops EV even with a static entitlement");
+  dynamic.observe(600, common, 0, 0, reserve);
+  require(dynamic.fault(), "overload cannot automatically re-enable borrowed power");
+  dynamic.reset();
+  require(!dynamic.fault(), "explicit reset releases the overload latch");
+  dynamic.observe(7000, common, 6101, 5000, reserve);
+  require(dynamic.fault(), "EV failing to follow its issued cap trips protection");
+  dynamic.reset();
+  constexpr uint32_t wrap_start = UINT32_MAX - 4999;
+  for (uint32_t elapsed = 0; elapsed < 10000; elapsed += 1000)
+    require(dynamic.step(0, 5960, 4200, 11000, true, wrap_start + elapsed) == 0,
+            "qualification remains continuous across millis wrap");
+  require(dynamic.step(0, 5960, 4200, 11000, true, wrap_start + 10000) == 4200,
+          "qualification completes across millis wrap");
+        dynamic.reset();
+        for (uint32_t now = 1000; now <= 11000; now += 1000)
+                require(dynamic.step(0, 4170, 4158, 11000, true, now, 100) == 0,
+                                                "100-W quantization cannot round the charging minimum above available headroom");
   using esphome::modbustcp::sunspec_scale_factor;
   using esphome::modbustcp::sunspec_scaled_value;
   int scale = esphome::modbustcp::SUNSPEC_SCALE_UNKNOWN;
@@ -103,7 +458,8 @@ void allocation() {
         require(solar_charge_limit(11000, true, false, minimum) == 11000, "disabled solar limit preserves requested power");
         require(solar_charge_limit(11000, false, true, minimum) == 11000, "solar limit requires solar-only mode");
         require(solar_charge_limit(6000, false, false, minimum) == 6000, "both options off preserve user request");
-        require(solar_charge_limit(4200, true, true, minimum) == 4200, "solar limit never raises grid or user limit");
+        require(solar_charge_limit(4200, true, true, minimum) == minimum, "solar cap can lower the grid ceiling to 6 A");
+        require(solar_charge_limit(4000, true, true, minimum) == 4000, "solar limit never raises grid or user limit");
         require(solar_charge_limit(0, true, true, minimum) == 0, "solar limit preserves manual and PV stop");
         require(std::isnan(solar_charge_limit(NAN, true, true, minimum)), "invalid request remains invalid");
         require(solar_charge_limit(11000, true, true, NAN) == 0, "unknown minimum fails closed");
@@ -154,6 +510,48 @@ void allocation() {
   require(solar_outwrte(12000, 10000) == -100, "reference caps requested percentage");
   require(std::isnan(solar_outwrte(100, 0)) && std::isnan(solar_outwrte(NAN, 10000)),
           "invalid reference or target cannot create a command");
+}
+
+void ev_policy_composition() {
+  using namespace esphome::power_distribution;
+  constexpr float minimum = esphome::modbus_server::XEMEX_MIN_CHARGE_POWER;
+  EvPolicy policy;
+  require(policy.limit(11500, minimum, 1000, 100) == 11500, "unrestricted EV has no hidden ceiling");
+  policy.options.solar_only = true;
+  policy.evaluated_options = 2;
+  policy.updated_ms = 1000;
+  require(policy.limit(11500, minimum, 1000, 100) == 0, "PV pause reaches the device ceiling");
+  policy.permitted = true;
+  policy.solar_limit = true;
+  require(policy.limit(11500, minimum, 1000, 100) == 4200, "solar ceiling fits allocator quantum");
+  require(policy.limit(4000, minimum, 1000, 100) == 4000, "solar mode never raises a lower request");
+  require(policy.limit(0, minimum, 1000, 100) == 0, "policy preserves a temporary manual stop");
+  policy.options.low_solar_grid = true;
+  require(policy.limit(11500, minimum, 1000, 100) == 4200,
+          "unused forecast option does not revoke a qualified PV permission");
+  policy.low_grid_permission = true;
+  require(policy.limit(11500, minimum, 1000, 100) == 0,
+          "new grid option cannot reuse an unevaluated forecast permission");
+  policy.evaluated_options = 6;
+  require(policy.limit(11500, minimum, 1000, 100) == 11500, "qualified low-solar permission lifts only solar cap");
+  require(policy.limit(6000, minimum, 1000, 100) == 6000, "forecast permission cannot bypass allocation");
+  policy.battery_allowed = false;
+  require(policy.limit(11500, minimum, 1000, 100) == 0, "unverified storage blocks device and actuator");
+  policy.storage_verified_ms = 1000;
+  require(policy.limit(6000, minimum, 1000, 100) == 6000, "verified storage preserves allocation");
+  policy.storage_fault = true;
+  require(policy.limit(6000, minimum, 1000, 100) == 0, "storage fault revokes the device ceiling");
+  policy.storage_fault = false;
+  require(policy.limit(6000, minimum, 11001, 100) == 0, "expired permissions revoke the ceiling");
+  policy.options.solar_only = false;
+  require(policy.limit(6000, minimum, 11001, 100) == 0, "storage expiry protects unrestricted charging too");
+  policy.battery_allowed = true;
+  require(policy.limit(6000, minimum, 11001, 100) == 6000, "explicit battery permission bypasses storage gate only");
+  require(policy.limit(NAN, minimum, 1000, 100) == 0, "invalid request fails closed");
+  require(policy.limit(6000, minimum, 1000, 0) == 0, "invalid quantum fails closed");
+  policy.options = {true, true, false};
+  policy.evaluated_options = 2;
+  require(policy.limit(6000, minimum, 1000, 100) == 0, "changed battery priority requires policy reevaluation");
 }
 
 void timing() {
@@ -270,7 +668,7 @@ void faults_and_precedence() {
   require(xemex_limit(0, 11500, false, -1, false) == 0,
           "policy permission cannot override user stop");
   require(xemex_limit(11500, 11500, true, 4200, false) == 4200,
-          "policy permission cannot override paragraph 14a");
+          "policy permission preserves the paragraph 14a budget ceiling");
   XemexChargeGuard guard;
   const XemexReading current{{9, 9, 9}, {1000, 1000, 1000}, 6000, 1000};
   require(guard.step(0, current, 1000) == 0 && guard.stop_count() == 0,
@@ -281,7 +679,13 @@ void faults_and_precedence() {
 }
 
 int main() {
+        grid_limits();
+        device_contract();
+  unique_priorities();
+        metered_allocation();
+        dynamic_reserve_changes();
   allocation();
+        ev_policy_composition();
   timing();
   faults_and_precedence();
   std::cout << "solar policy tests passed\n";

@@ -70,6 +70,10 @@ globals:
   - id: hp_power_last_update_ms
     type: uint32_t
     initial_value: '0'
+  - id: hp_budget_reading
+    type: esphome::power_distribution::SolarSample
+  - id: ev_budget_reading
+    type: esphome::power_distribution::SolarSample
   - id: ohmpilot_power_last_update_ms
     type: uint32_t
     initial_value: '0'
@@ -499,6 +503,7 @@ sensor:
       - lambda: |-
             const float value = esphome::modbustcp::sunspec_scaled_value(x, id(sf_ev_power), true);
             if (!std::isfinite(value)) return {};
+            id(ev_budget_reading) = {-value, millis()};
             return -value;
       - lambda: 'return (fabsf(x) > 30000.0f) ? NAN : x;'
       - filter_out: nan
@@ -664,9 +669,10 @@ sensor:
     accuracy_decimals: 0
     filters:
       - lambda: |-
-            const float value = esphome::modbustcp::sunspec_scaled_value(x, id(sf_hp_power), true);
-            if (!std::isfinite(value)) return {};
-            return -value;
+          const float value = esphome::modbustcp::sunspec_scaled_value(x, id(sf_hp_power), true);
+          if (!std::isfinite(value)) return {};
+          id(hp_budget_reading) = {-value, millis()};
+          return -value;
       - lambda: 'return (fabsf(x) > 30000.0f) ? NAN : x;'
       - filter_out: nan
       - median:
@@ -1276,6 +1282,9 @@ text_sensor:
     filters:
       - lambda: 'if (id(fronius_storage_writer_status).has_state() && id(fronius_storage_writer_status).state == x) return {}; return x;'
     entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_fronius
+      sorting_weight: 21
     update_interval: 1s
     lambda: |-
       if (id(fronius_storage_fault)) return std::string("Schutzpause (automatische Wiederpruefung): ") +

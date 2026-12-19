@@ -1,0 +1,47 @@
+web_server:
+  sorting_groups:
+    - id: sg_osshpcf
+      name: "OSSHPCF Diagnose (EG1)"
+      sorting_weight: 7.5
+
+text_sensor:
+  - platform: template
+    name: "${device_name} EG1 OSSHPCF Read Status"
+    id: eg1_osshpcf_read_status
+    icon: "mdi:message-reply-text"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_osshpcf
+      sorting_weight: 0
+    update_interval: 1s
+    lambda: |-
+      const std::string status = id(hems_eg1).semp_read_status();
+      if (id(eg1_osshpcf_read_status).has_state() &&
+          id(eg1_osshpcf_read_status).state == status) {
+        return {};
+      }
+      return status;
+
+  - platform: template
+    name: "${device_name} EG1 OSSHPCF Binding Status"
+    id: eg1_osshpcf_binding_status
+    filters:
+      - lambda: 'if (id(eg1_osshpcf_binding_status).has_state() && id(eg1_osshpcf_binding_status).state == x) return {}; return x;'
+    icon: "mdi:link-check"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_osshpcf
+      sorting_weight: 1
+    update_interval: 5s
+    lambda: "return id(hems_eg1).semp_binding_status();"
+
+button:
+  - platform: template
+    name: "${device_name} EG1 OSSHPCF Daten lesen"
+    icon: "mdi:database-arrow-down"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_osshpcf
+      sorting_weight: 2
+    on_press:
+      - lambda: "id(hems_eg1).request_semp_read();"

@@ -63,7 +63,7 @@ sensor:
       if (!id(hems_cs).is_limit_active()) return NAN;
       return id(hems_cs).current_limit_w() - id(hems_eg1).current_power_w();
 
-  # --- §14a active power limit (sg_netz) — EEBus value or 4200 W from DI1/simulation ---
+  # --- §14a active power limit (sg_netz) — EEBus has priority over the local budget ---
   - platform: template
     name: "${device_name} §14a Leistungslimit"
     icon: "mdi:transmission-tower-export"
@@ -74,9 +74,10 @@ sensor:
     accuracy_decimals: 0
     update_interval: 5s
     lambda: |-
-      if (id(hems_cs).is_limit_active()) return id(hems_cs).current_limit_w();
-      if (id(grid_provider_switch).state || id(manual_enwg_test).state) return 4200.0f;
-      return NAN;
+      return esphome::power_distribution::grid_limit(
+          id(hems_cs).is_limit_active(), id(hems_cs).current_limit_w(),
+          id(grid_provider_switch).state, id(manual_enwg_test).state,
+          id(enwg_local_budget_w).state).watts;
 
   - platform: template
     name: "${device_name} Power Limitation Events"
@@ -128,13 +129,7 @@ binary_sensor:
         - text_sensor.template.publish:
             id: last_enwg_event
             state: !lambda 'return std::string("Aktiviert (DI1): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-        - script.execute: xemex_update
-        - light.turn_on:
-            id: status_led
-            effect: "Paragraph14a Warning Flash"
-        - switch.turn_on: relay_1
-        - lambda: |-
-            id(hems_eg1).set_limit(4200.0f);
+        - script.execute: update_grid_limit
     on_release:
       then:
         - lambda: |-
@@ -142,12 +137,7 @@ binary_sensor:
         - text_sensor.template.publish:
             id: last_enwg_event
             state: !lambda 'return std::string("Beendet (DI1): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-        - script.execute: xemex_update
-        - lambda: |-
-            id(hems_eg1).clear_limit();
-        - light.turn_off:
-            id: status_led
-        - switch.turn_off: relay_1
+        - script.execute: update_grid_limit
 
 interval:
   - interval: 5s
@@ -259,7 +249,7 @@ text_sensor:
     lambda: |-
       if (id(hems_cs).is_limit_active()) return {"Active - EEBus digital (CS)"};
       if (id(grid_provider_switch).state) return {"Active - Relay DI1"};
-      if (id(manual_enwg_test).state)     return {"Active - Simulation 4200 W"};
+      if (id(manual_enwg_test).state)     return {"Active - Simulation"};
       return {"Inactive - Normal Operation"};
 
   - platform: template
@@ -314,6 +304,31 @@ button:
     on_press:
       - lambda: "id(hems_cs).forget_pairing(id(hems_cs).paired_remote_ski());"
 
+number:
+  - platform: template
+    disabled_by_default: true
+    name: "${device_name} §14a Gesamtbudget DI1 und Simulation"
+    id: enwg_local_budget_w
+    icon: "mdi:gauge"
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_netz
+      sorting_weight: 2
+    unit_of_measurement: "W"
+    min_value: 0
+    max_value: 30000
+    step: 10
+    mode: SLIDER
+    initial_value: 7560
+    restore_value: true
+    optimistic: true
+    on_value:
+      - if:
+          condition:
+            lambda: 'return id(grid_provider_switch).state || id(manual_enwg_test).state;'
+          then:
+            - script.execute: update_grid_limit
+
 # §14a hardware relay (PCA9554 channel 0) — controlled by CS on_limit_active and DI1/simulation
 switch:
   - platform: gpio
@@ -333,7 +348,7 @@ switch:
 
   - platform: template
     disabled_by_default: true
-    name: "${device_name} §14a-Simulation (4200 W)"
+    name: "${device_name} §14a-Simulation"
     id: manual_enwg_test
     icon: "mdi:transmission-tower-import"
     web_server:
@@ -343,19 +358,13 @@ switch:
     turn_on_action:
       - lambda: |-
           id(manual_enwg_test).publish_state(true);
-          ESP_LOGW("enwg", "Simulation: Netzbetreiber aktiviert Leistungsbegrenzung 4200 W");
+          ESP_LOGW("enwg", "Simulation: Netzbetreiber aktiviert Gesamtbudget %.0f W", id(enwg_local_budget_w).state);
           float _ev = id(power_limit_events).state;
           id(power_limit_events).publish_state(std::isnan(_ev) ? 1.0f : _ev + 1.0f);
       - text_sensor.template.publish:
           id: last_enwg_event
           state: !lambda 'return std::string("Aktiviert (Sim): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-      - script.execute: xemex_update
-      - light.turn_on:
-          id: status_led
-          effect: "Paragraph14a Warning Flash"
-      - switch.turn_on: relay_1
-      - lambda: |-
-          id(hems_eg1).set_limit(4200.0f);
+      - script.execute: update_grid_limit
     turn_off_action:
       - lambda: |-
           id(manual_enwg_test).publish_state(false);
@@ -363,12 +372,7 @@ switch:
       - text_sensor.template.publish:
           id: last_enwg_event
           state: !lambda 'return std::string("Beendet (Sim): ") + id(ha_time).now().strftime("%d.%m.%Y %H:%M:%S");'
-      - script.execute: xemex_update
-      - light.turn_off:
-          id: status_led
-      - switch.turn_off: relay_1
-      - lambda: |-
-          id(hems_eg1).clear_limit();
+      - script.execute: update_grid_limit
 
 # WS2812 onboard RGB LED (GPIO38) — §14a status indicator
 light:

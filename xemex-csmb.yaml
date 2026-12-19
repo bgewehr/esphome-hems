@@ -8,6 +8,11 @@ web_server:
       sorting_weight: 2
 
 globals:
+  - id: budget_last_ev
+    type: float
+    initial_value: '-1.0f'
+  - id: ev_budget_device
+    type: esphome::power_distribution::ConsumerDevice
   # Abgeleiteter Wert: wird beim Boot und bei jeder Slider-Aenderung aus
   # ev_limit_w berechnet — KEIN eigener NVS-Restore (sonst ueberlebt ein
   # veralteter Wert den Slider-Restore und wird beim Limit-Ende angewendet)
@@ -16,7 +21,7 @@ globals:
     initial_value: "1.0"
   - id: ev_user_limit_w
     type: float
-    restore_value: true
+    restore_value: false
     initial_value: "11500.0"
   - id: ev_budget_override_active
     type: bool
@@ -25,6 +30,10 @@ globals:
     type: esphome::modbus_server::XemexReading
   - id: xemex_guard
     type: esphome::modbus_server::XemexChargeGuard
+  - id: xemex_power_trim
+    type: esphome::modbus_server::XemexPowerTrim
+  - id: xemex_phase_selector
+    type: esphome::modbus_server::XemexPhaseSelector
   - id: xemex_latched
     type: bool
     restore_value: true
@@ -35,7 +44,7 @@ globals:
     type: uint32_t
     initial_value: "0"
 
-# Boot: Slider und CT-Addons aus der persistenten Benutzergrenze ableiten
+# Boot: Manuelle Vorgabe ohne Wiederherstellung einer alten Benutzergrenze
 esphome:
   on_boot:
     - priority: 800.0
@@ -52,6 +61,42 @@ esphome:
               }
               id(xemex_sent_at) = millis();
             });
+    - priority: 700.0
+      then:
+        - lambda: |-
+            id(ev_budget_device) = {"EV", [](uint32_t now) {
+              using esphome::power_distribution::Consumer;
+              const esphome::power_distribution::EvPolicy policy{
+                {id(charge_battery_first).state, id(charge_ev_solar_support_only).state,
+                 id(charge_ev_grid_low_solar).state}, id(charge_ev_solar_limit).state,
+                id(solar_ev_permitted), id(solar_low_grid_permitted), id(solar_policy_options),
+                id(solar_policy_updated_ms), id(sw_include_ev).state,
+                id(fronius_storage_fault), id(storage_verified_ms)};
+              const float maximum = policy.limit(std::min(id(ev_budget_max).state, id(ev_user_limit_w)),
+                esphome::modbus_server::XEMEX_MIN_CHARGE_POWER, now, 100.0f);
+              const auto measured = id(ev_budget_reading);
+              const bool fresh = id(xemex_reading).fresh(now) && !id(xemex_latched) &&
+                  measured.valid(now, 30000.0f) && now - measured.updated_ms <= 5000;
+              const float effective = id(xemex_effective_w).state;
+              return Consumer{id(ev_budget_prio).state,
+                  std::max(id(ev_budget_min).state, esphome::modbus_server::XEMEX_MIN_CHARGE_POWER),
+                  maximum, 100.0f, measured, effective, id(budget_last_ev), true,
+                  fresh && std::isfinite(effective) && effective <= id(budget_last_ev), fresh};
+            }, [](float watts) {
+              if (id(budget_last_ev) != watts || id(ev_limit_w).state != watts) {
+                id(budget_last_ev) = watts;
+                id(ev_budget_override_active) = true;
+                id(ev_limit_w).make_call().set_value(watts).perform();
+                id(ev_budget_override_active) = false;
+              }
+            }, []() {
+              id(budget_last_ev) = -1.0f;
+              id(ev_budget_override_active) = true;
+              id(ev_limit_w).make_call().set_value(id(ev_user_limit_w)).perform();
+              id(ev_budget_override_active) = false;
+            }, "Stellwert"};
+            if (!id(budget_devices).add(&id(ev_budget_device)))
+              ESP_LOGE("budget_device", "EV registration failed");
     - priority: -100.0
       then:
         - lambda: |-
@@ -166,15 +211,20 @@ modbus_server:
 # ── EV Leistungsbegrenzung ────────────────────────────────────────────────────
 # Kontinuierlicher W-Slider statt Dropdown — gleiche Behandlung wie die
 # Leistungsgrenzen der anderen SteuVE. Umrechnung W -> Addon-Ampere:
-#   amps  = W / 693        (3 Phasen x 231 V)
-#   addon = 50 - amps - 2.6 - 2.40
-#   2.40 A Vorsteuerung bilden 6 kW auf die gemessene 9-A-Stufe ab.
-# Unter 8 A kann die Wallbox keinen stabilen Ladestrom einstellen. Diese
-# Sollwerte (insbesondere das §14a-Maximum 4.200 W) werden sicher auf AUS
-# abgebildet -> Addon 47.4 stoppt das Laden.
+#   3-phasig (ab 4.158 W):  amps = W / 693 (3 Phasen x 231 V), addon = 50 - amps - 2.6 - Vorsteuerung
+#   1-phasig (1.386-4.158 W): amps = W / 231; L1 wie oben, L2/L3 fest +47.4 A (gesperrt).
+#     ACHTUNG Testbefund 2026-12-05: Wallbox-Firmware 1.13.4.55 fuehrt die
+#     physische 3->1-Umschaltung NICHT aus (eDLB nimmt das Phasen-Minimum,
+#     PHASE1-Schedules kappen nur skalar). Sollwerte in diesem Fenster fuehren
+#     daher zur Ladepause; der Budgetverteiler bleibt deshalb auf dem
+#     3-phasigen Minimum von 4.158 W. Regime reaktivierbar nach Firmware-Update.
+#   Startwert 2.40 A; langsame, begrenzte Nachfuehrung aus der EV-Istleistung.
+# Unter 6 A 1-phasig (1.386 W) werden Sollwerte auf AUS abgebildet.
+# Rueckschaltung 1 -> 3 Phasen erst nach 120 s Mindesthaltezeit (Schuetzschonung);
+# solange gilt 1-phasig max. 16 A (3,7 kW). Abwaertswechsel wirken sofort.
+# DI1, Simulation und EEBus verwenden denselben Budgetanteil; strengere Grenzen bleiben erhalten.
 # ab ~11.4 kW gilt "unbegrenzt" (Addon 1.0, Fahrzeug limitiert selbst).
-# Alle Stellwerte laufen durch xemex_update; DI1 und Simulation erzwingen AUS.
-# EEBus begrenzt zusaetzlich auf den zugeteilten EV-Budgetanteil.
+# Alle Stellwerte laufen durch xemex_update.
 number:
   - platform: template
     disabled_by_default: false
@@ -197,7 +247,11 @@ number:
         - lambda: |-
             if (!id(ev_budget_override_active)) {
               id(ev_user_limit_w) = x;
-              if (id(hems_cs).is_limit_active()) id(distribute_budget).execute();
+              if (esphome::power_distribution::grid_limit(
+                  id(hems_cs).is_limit_active(), id(hems_cs).current_limit_w(),
+                  id(grid_provider_switch).state, id(manual_enwg_test).state,
+                  id(enwg_local_budget_w).state).active)
+                id(distribute_budget).execute();
             }
         - script.execute: xemex_update
 
@@ -369,39 +423,41 @@ script:
           const uint32_t now = millis();
           const float requested = esphome::modbus_server::xemex_limit(
               id(ev_user_limit_w), id(ev_limit_w).state, id(hems_cs).is_limit_active(),
-              id(budget_last_ev), id(grid_provider_switch).state || id(manual_enwg_test).state);
-            const uint8_t options = (id(charge_battery_first).state ? 1 : 0) |
-              (id(charge_ev_solar_support_only).state ? 2 : 0) |
-              (id(charge_ev_grid_low_solar).state ? 4 : 0);
-            const float solar_requested = esphome::power_distribution::solar_ev_limit(
-              requested, id(charge_ev_solar_support_only).state,
-              id(solar_ev_permitted) && esphome::power_distribution::solar_options_match(
-                options, id(solar_policy_options), id(solar_low_grid_permitted)),
-              id(solar_policy_updated_ms), now);
+              id(budget_last_ev), id(grid_provider_switch).state, id(manual_enwg_test).state);
+          const esphome::power_distribution::EvPolicy policy{
+              {id(charge_battery_first).state, id(charge_ev_solar_support_only).state,
+               id(charge_ev_grid_low_solar).state}, id(charge_ev_solar_limit).state,
+              id(solar_ev_permitted), id(solar_low_grid_permitted), id(solar_policy_options),
+              id(solar_policy_updated_ms), id(sw_include_ev).state,
+              id(fronius_storage_fault), id(storage_verified_ms)};
+          const float ceiling = policy.limit(id(ev_budget_max).state,
+              esphome::modbus_server::XEMEX_MIN_CHARGE_POWER, now, 100.0f);
+          const float protected_request = std::isfinite(requested) ? std::min(requested, ceiling) : 0.0f;
           id(xemex_guard).latched = id(xemex_latched);
-            const float solar_limited = esphome::power_distribution::solar_charge_limit(
-              solar_requested, id(charge_ev_solar_support_only).state,
-              id(charge_ev_solar_limit).state, esphome::modbus_server::XEMEX_MIN_CHARGE_POWER,
-              id(solar_low_grid_permitted));
-          const float protected_request = esphome::power_distribution::storage_ev_limit(
-              solar_limited, id(sw_include_ev).state, id(fronius_storage_fault),
-              id(storage_verified_ms), now);
           const float watts = id(xemex_guard).step(protected_request, id(xemex_reading), now);
           id(xemex_latched) = id(xemex_guard).latched;
-          id(xemex_effective_w).publish_state(std::isfinite(watts) ? watts : 0.0f);
+          const float shaped = id(xemex_phase_selector).step(watts, now);
+          id(xemex_effective_w).publish_state(std::isfinite(shaped) ? shaped : 0.0f);
           std::string status = id(xemex_guard).status;
-          if (watts > 0.0f && solar_limited < solar_requested) status += " (Solar limit)";
-          if (protected_request == 0.0f && solar_requested > 0.0f) status += " (Speicherfreigabe fehlt)";
-          if (solar_requested == 0.0f && requested > 0.0f) status += " (PV pause)";
+          if (id(xemex_phase_selector).mode() == esphome::modbus_server::XemexPhaseMode::SINGLE)
+            status += " (1-phasig)";
+          if (id(xemex_phase_selector).held()) status += " (Phasenwechsel wartet)";
+          if (protected_request > 0.0f && protected_request < requested) status += " (Geraetedeckel/Solar limit)";
+          if (protected_request == 0.0f && requested > 0.0f) {
+            const bool storage_blocked = esphome::power_distribution::storage_ev_limit(
+                requested, policy.battery_allowed, policy.storage_fault, policy.storage_verified_ms, now) == 0.0f;
+            status += storage_blocked ? " (Speicherfreigabe fehlt)" : " (PV pause/Geraetedeckel)";
+          }
           if (id(grid_provider_switch).state) status += " (DI1)";
           if (id(manual_enwg_test).state) status += " (Simulation)";
           if (id(xemex_status).state != status) id(xemex_status).publish_state(status);
-          const auto report = esphome::modbus_server::xemex_report(watts, id(xemex_reading), now);
-          const float addon = esphome::modbus_server::xemex_addon(watts);
-          id(ladebegrenzung_addon) = addon;
-          id(ct1addon).publish_state(addon);
-          id(ct2addon).publish_state(addon);
-          id(ct3addon).publish_state(addon);
+          const float feedforward = id(xemex_power_trim).step(shaped, id(xemex_reading), now);
+          const auto report = esphome::modbus_server::xemex_report(shaped, id(xemex_reading), now, feedforward);
+          const auto addons = esphome::modbus_server::xemex_addons(shaped, feedforward);
+          id(ladebegrenzung_addon) = addons[0];
+          id(ct1addon).publish_state(addons[0]);
+          id(ct2addon).publish_state(addons[1]);
+          id(ct3addon).publish_state(addons[2]);
           for (size_t phase = 0; phase < report.size(); ++phase) {
             uint32_t raw;
             memcpy(&raw, &report[phase], sizeof(raw));
@@ -498,6 +554,9 @@ button:
   - platform: template
     name: "${device_name} EV Sperre zuruecksetzen"
     entity_category: config
+    web_server:
+      sorting_group_id: sg_wallbox
+      sorting_weight: 16
     on_press:
       - lambda: |-
           if (id(xemex_guard).reset(id(ev_user_limit_w), id(xemex_reading), millis())) {

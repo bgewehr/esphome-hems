@@ -1,7 +1,7 @@
 # Xemex CSMB EV-Regelung
 
-Dokumentationsabgleich: 2026-10-17. Der letzte hier ausgewertete
-6-kW-Hardwaretest stammt vom 2026-10-07; keine neue Gesamtfreigabe.
+Dokumentationsabgleich: 2026-11-04. Neue Firmware zur Leistungskalibrierung
+ist installiert; keine Gesamtfreigabe fuer physische §14a-Dimmung.
 
 ## Ziel
 
@@ -104,8 +104,8 @@ Messabweichung. Mit 0,65 A Vorsteuerung blieb die Wallbox auf 8 A und lieferte
 in den letzten 120 s 5,45 kW. Mit 2,81 A sprang sie bis auf 10 A und lieferte
 zuletzt etwa 6,56 kW. Aus den dabei gemessenen CSMB-Umschaltpunkten liegt das
 9-A-Fenster fuer die Vorsteuerung zwischen etwa 2,32 und 2,58 A. Der finale
-Mittelwert ist 2,40 A beziehungsweise rund 1,66 kW. Die 8-A-Mindeststrom- und
-Unbegrenzt-Schwellen beziehen sich weiterhin auf den unverfaelschten
+Mittelwert ist 2,40 A beziehungsweise rund 1,66 kW. Die damaligen 8-A-Mindeststrom-
+und Unbegrenzt-Schwellen bezogen sich auf den unverfaelschten
 Benutzersollwert.
 
 ## Implementierungsstand
@@ -113,14 +113,108 @@ Benutzersollwert.
 - Fronius-EV-Polling: 1 s
 - Medianfilter der drei EV-Phasenstroeme entfernt
 - unverzoegerter Plausibilitaetsfilter gegen Faktor-10-Ausreisser implementiert
-- proportionale Rueckkopplung mit `Kp = 0,2` fuer alle drei Phasen implementiert
-- 2,40-A-Vorsteuerung im gemessenen 9-A-Fenster implementiert
-- Wiederanlaufmodus unter 5 kW: ungedaempfter CSMB-Stellwert bis zur stabilen
-	Mindestladestufe
-- Sollwerte unter 8 A werden sicher auf AUS abgebildet; damit fuehrt das
-	§14a-Maximum von 4.200 W deterministisch zum Ladestopp
-- Firmware-Clean-Build und OTA fuer den unten beschriebenen Test erfolgreich; damalige Build-Zeit:
-	`Oct 7 2026 10:56:20` (Integrationsfix `d643778`)
+- proportionale Rueckkopplung fuer alle drei Phasen implementiert; Verstaerkung
+	seit 2026-12-05 `Kp = 0,35` (vorher 0,2). Voraussetzung dafuer sind die am
+	selben Tag verkuerzten Wallbox-Intervalle:
+	`smart.external.limit.update.interval` 60 -> 15 s,
+	`smart.external.limit.hysteresis.ramp.up.step.time.seconds` 60 -> 15 s,
+	`smart.external.limit.update.interval.when.suspended` 180 -> 60 s.
+	Stabilitaetsprodukt Gain x Totzeit damit ~5 gegenueber ~12 beim alten
+	stabilen Stand; bei Rueckbau der Wallbox-Intervalle auch Kp auf 0,2 senken.
+- Paragraf-14a-Timing-Messung 2026-12-05 (Simulation, Enyaq bei 8,1 kW):
+	Dimmbefehl bis EV-Leistung konform nach 18 s (Anforderung: wirksam
+	innerhalb 2 Minuten am Netzanschlusspunkt; Marge >6x). Aufhebung bis
+	Wiederanlauf ueber 7 kW nach 26 s. Beim 4.200-W-Gesamtbudget pausiert
+	das EV vollstaendig, sobald die Waermepumpe laeuft, weil der EV-Anteil
+	dann unter die 3-phasige Mindestleistung 4.158 W faellt (Budget wird
+	eingehalten; 1-phasiges Weiterladen scheitert an der Wallbox, siehe
+	Phasenumschaltungs-Testbefund).
+- Startwert der Vorsteuerung 2,40 A; begrenzte Nachfuehrung zwischen -2 und
+	4 A aus der tatsaechlichen EV-Leistung. Nach einem Sollwertwechsel 60 s
+	Einschwingzeit, danach hoechstens alle 30 s eine Korrektur aus mindestens
+	fuenf verschiedenen Leistungsmesswerten der letzten 15 s. Korrektur je
+	Schritt hoechstens -0,5 beziehungsweise +0,25 A. Zielband: 0 bis 200 W
+	unter Sollwert, ohne Hochregeln innerhalb dieses Bandes.
+- Wiederanlaufmodus nur unter 500 W: ungedaempfter CSMB-Stellwert.
+	Der sprunghafte Wechsel der Verstaerkung bei 5 kW ist entfernt.
+- Bei Sollwertwechsel, ungueltigen Messwerten oder einer Ausfuehrungsluecke
+	ueber 5 s wird die Nachfuehrung verworfen; sie ist nicht persistent.
+- Quellstand 2026-11-05: Mindestleistung 4.158 W (6 A bei 693 W/A).
+	DI1, Simulation und EEBus aktivieren denselben Budgetverteiler. Fuer DI1
+	und Simulation gilt ein gemeinsames Eingangslimit von 4.200 W; ein
+	strengeres EEBus-Limit bleibt erhalten. Der EV-Pfad uebernimmt seinen
+	Budgetanteil, nicht pauschal 4.200 W oder Budget-Max. Die zusaetzliche
+	8-A-Sperre fuer aktive Budgets ist entfernt. Eine gemessene physische
+	Regelguete-Abnahme im Dimmzustand bleibt erforderlich.
+	Benutzer- und Budgetgrenzen sowie PV-/Storage-Sperren bleiben vorrangig;
+	unter 4.158 W bleibt die Ladepause.
+- Die Ladestarterkennung verlangt mindestens 8 s mit mindestens 5 A,
+	damit die bei 6 A PWM gemessenen etwa 5,7 A auch die Abbruchueberwachung
+	aktivieren. Watchdog, Wiederanlaufwartezeit und Verriegelung bleiben erhalten.
+- Vorheriger Firmware-Clean-Build und OTA erfolgreich, Build-Zeit am Geraet:
+	`Nov 4 2026 23:04:44`. Hosttests `xemex_control` und `solar_policy` bestanden.
+
+## 1-phasiges Laden (Phasenumschaltung 3 <-> 1)
+
+Stand 2026-12-05. Der Enovates-Controller kann waehrend einer Ladesitzung von
+3 auf 1 Phase wechseln (`ConnectorSwitch3to1PhaseSupported = true`,
+`smart.transaction.allowed.switch.phases = true`). Es gibt kein direktes
+Kommando; der interne Smart-Scheduler waehlt die Phasenzahl selbst aus
+`connector.phases.supported.1` und dem je Phase verfuegbaren Budget aus dem
+externen Limit (emulierter CSMB, 50-A-Installationslimit, 6 A Mindeststrom je
+Phase). Am Controller wurde dafuer `connector.phases.supported.1` von `3` auf
+`1,3` gesetzt (Werksdefault).
+
+Steuerprinzip der Emulation (Budget-Verknappung statt Kommando):
+
+```text
+watts >= 4.158 W:           3-phasig, symmetrisch (unveraendert)
+1.386 W <= watts < 4.158 W: 1-phasig:
+                              L1      = I_ist + (50 - W/231 - 2,6 - Vorsteuerung)
+                              L2, L3  = I_ist + 47,4  (Headroom < 6 A -> gesperrt)
+watts < 1.386 W:            Stopp, alle Phasen + 47,4 (unveraendert)
+```
+
+- Gesperrte Phasen werden hart gemeldet (keine Daempfung); L1 verwendet
+	dieselbe proportionale Rueckkopplung und Vorsteuerung wie der 3-phasige
+	Pfad, die Nachfuehrung rechnet 1-phasig mit 231 W/A statt 693 W/A.
+- `XemexPhaseSelector`: Abwaertswechsel (3 -> 1) und Stopps wirken sofort,
+	damit Budget-, EEBus- und Netzvorgaben nie ueberschritten werden. Die
+	Rueckschaltung 1 -> 3 wartet 120 s Mindesthaltezeit (Schuetzschonung);
+	solange wird 1-phasig auf 16 A (3.696 W) gedeckelt. Der Regelstatus zeigt
+	"(1-phasig)" beziehungsweise "(Phasenwechsel wartet)".
+- Mindestleistung des EV-Budgetpfads ist damit 1.386 W (6 A x 231 V);
+	der nutzbare Bereich ist 1,4 bis 11 kW mit einer Luecke zwischen
+	3,7 und 4,16 kW (16 A 1-phasig bis 6 A 3-phasig).
+- Modbus-TCP-EMS der Wallbox bietet bewusst kein Phasenregister
+	(Register 50 ist read-only); der Weg ueber das Phasenbudget ist der
+	vom Hersteller vorgesehene Mechanismus des Smart-Schedulers.
+- **Testbefund 2026-12-05 (Enyaq, Live-Test):** Firmware 1.13.4.55 fuehrt die
+	physische 3->1-Umschaltung lokal nicht aus, obwohl
+	`ConnectorSwitch3to1PhaseSupported=true` gemeldet wird:
+	1. eDLB aggregiert die drei Phasenbudgets zum **Minimum** und wendet es
+	   als skalares Chargepoint-Limit an ("current external limit ...
+	   current=0.0"); asymmetrische CSMB-Stroeme erzeugen daher nur eine
+	   Ladepause, keine Mono-Zuteilung.
+	2. `smart.external.limit.limit.phase=1` aendert nur das Phasen-Etikett
+	   des Limits ("Limited now: 16 Amp Mono phase"); es wird auf alle drei
+	   Phasen angewendet ("expected limit to: L1/L2/L3 gleich"); das Fahrzeug
+	   laedt weiter 3-phasig (gemessen 9,2 kW). Nicht verwenden.
+	3. Ein Connector-Schedule `16 A / PHASE1` (Admin-Monitor) wird ebenfalls
+	   nur skalar gekappt; auch nach EVCC-Reset und Neuverhandlung blieb der
+	   Schuetz 3-polig (gemessen 5,2 kW auf 3 Phasen bei "PHASE1"-Schedule).
+	Der Budgetverteiler nutzt deshalb weiter das 3-phasige Minimum 4.158 W;
+	das 1-Phasen-Regime der Emulation bleibt fuer manuelle Sollwerte und
+	einen erneuten Test nach einem Wallbox-Firmware-Update erhalten.
+- Offene Punkte: Wallbox-Firmware-Updates auf Phasenumschaltung pruefen
+	(Changelog zu ConnectorSwitch3to1PhaseSupported); alternativ waere die
+	Umschaltung nur ueber ein OCPP-Ladeprofil mit numberPhases vom Backend
+	moeglich (lokal nicht ansteuerbar).
+	Der direkte 6-A-Test unten belegt keine 4,2-kW-Regelguete ueber Xemex.
+	Ein 6-A-Sollwert garantiert bei abweichender Netzspannung nicht automatisch
+	hoechstens 4.200 W Istleistung. Einschwingphase und stationaere Genauigkeit
+	sind getrennt zu bewerten; die Nachfuehrung garantiert keinen sofortigen
+	physischen Leistungsdeckel.
 - OpenEEBUS-Submodul: Branch `hems`
 
 ## Hardware-Abnahme
@@ -131,6 +225,79 @@ deren Teiltests stehen im [Budgetkonzept](power-distribution-concept.md).
 Sie belegen keine neue stationaere 6-kW-Regelguete. Die vollstaendige
 Hardwareabnahme bleibt offen; Softwaretests und erfolgreicher OTA-Start sind
 kein Ersatz fuer die nachstehenden Kriterien.
+
+### Leistungskalibrierung vom 2026-11-04/05
+
+Firmware `Nov 4 2026 23:04:44`, Enovates/NewMotion 17B10680, Skoda Enyaq
+80x. Die Anschlussgrenze blieb unveraendert bei 16 A. Fuenf aufeinanderfolgende
+Sollwertstufen wurden jeweils 360 s mit 1-s-Abstand erfasst. Alle 1.800 Samples
+ohne REST-Lesefehler. Captures:
+`private/captures/ev-calibration-20261104-230721-{1..5}-{Sollwert}.csv`.
+
+| Sollwert | Mittelwert letzte 120 s | Minimum | Maximum |
+| --- | --- | --- | --- |
+| 4.200 W, erster Lauf | 3.903 W | 3.895 W | 3.909 W |
+| 6.000 W | 6.052 W | 5.893 W | 6.147 W |
+| 8.000 W | 7.806 W | 7.546 W | 8.001 W |
+| 10.000 W | 9.515 W | 9.240 W | 9.734 W |
+| 4.200 W, Ruecksprung | 3.925 W | 3.922 W | 3.930 W |
+
+Ein vorheriger Capture mit der festen Vorsteuerung und dem 5-kW-Verstaerkungssprung
+ergab bei 4.200 W Vorgabe 4.876 bis 5.341 W, Mittelwert 5.060 W; alle 180
+Samples oberhalb der Vorgabe. Datei:
+`private/captures/ev-4200-fake-xemex-manual-20261104.csv`.
+
+Die Einschwingphasen sind nicht in der obigen Tabelle enthalten. Im ersten
+neuen 4,2-kW-Lauf wurden anfangs bis zu 7.156 W beobachtet. Die Nachfuehrung
+ist deshalb kein sofortiger physischer Leistungsdeckel. Die etwa 300 W
+Unterleistung bei 4,2 kW bleibt ein offener Kalibrierungspunkt.
+
+Zusaetzlich 48 Abfragen des internen Wallboxzaehlers zwischen 23:30:08 und
+23:38:00 Uhr: in allen Stichproben Schuetz geschlossen, keine Controllerfehler.
+Zuletzt etwa 3,9 kW bei 10,3 % PWM. Kein Nachweis lueckenloser Ueberwachung.
+
+Der Betreiber bestaetigte anschliessend **100 % Fahrzeug-Ladezustand**.
+Spaetere Pausen und sinkende Stromaufnahme sind daher kein Nachweis eines
+Reglerfehlers. Bei einer anschliessenden 6-kW-Diagnose erlaubte die Wallbox
+10,8 A, waehrend das Fahrzeug nur etwa 3,5 A abnahm. Der Zeitpunkt, ab dem
+das Fahrzeug die Messreihe selbst begrenzte, ist nicht bestimmt. Die obigen
+Werte sind Beobachtungen, keine vollstaendige Regelguete-Abnahme. Ein
+beobachteter Ladeabbruch rechtfertigt ohne weitere Evidenz keine Aenderung
+des Abbruchschutzes; dieser blieb unveraendert.
+
+Weitere aktive Ladeversuche wurden beendet, die urspruengliche Benutzergrenze
+4.200 W separat wiederhergestellt und ausgelesen. DI1 und Simulation bleiben
+auf Stopp; eine physische §14a-Dimmfreigabe ist nicht erteilt. Fuer die
+restliche Abnahme wird ein Fahrzeug benoetigt, das kontinuierlich die
+angebotene Leistung aufnehmen kann.
+
+### Mindeststromtest vom 2026-11-04
+
+Enovates/NewMotion 17B10680, Skoda Enyaq 80x, bereits laufende dreiphasige
+Ladung. Capture: `private/captures/wallbox-min-current-20261104-2017.csv`.
+Die Anschluss-Softwaregrenze `chargepoint.max.amp.per.phase.soft.connector.1`
+wurde von 16 A auf 8, 7 und 6 A abgesenkt. HEMS-Sollwert unveraendert 6.500 W;
+keine Aenderung an Firmware, Phasenzahl oder Schutzparametern.
+
+| Anschlussgrenze | PWM | Beobachtungsfenster | Samples | Leistung ab Sekunde 20 |
+| --- | --- | --- | --- | --- |
+| 8 A | 13,3 % | 119 s | 8 | 4.968 bis 5.012 W |
+| 7 A | 11,7 % | 120 s | 8 | 4.352 bis 4.361 W |
+| 6 A | 10,0 % | 121 s | 13 | 3.896 bis 3.898 W |
+
+Bei 6 A Vorgabe lagen die tatsaechlichen Phasenstroeme bei etwa 5,7 bis
+5,9 A. In allen 29 Samples: Schuetz geschlossen, keine Controllerfehler.
+Wegen Browser-Drosselung sind die Messabstaende ungleichmaessig; insbesondere
+gibt es Luecken bis 60 s. Kein Nachweis unterbrechungsfreier Ueberwachung.
+Nach Testende wurde die urspruengliche Anschlussgrenze von 16 A wiederhergestellt
+und separat ausgelesen; die Ladung lief weiter.
+
+Der Test belegt das Absenken einer laufenden Ladung auf 6 A, nicht Start oder
+Wiederanlauf bei 6 A und nicht die Xemex-Regelguete bei entsprechend kleinen
+HEMS-Sollwerten. Die damals laufende Firmware hatte unveraendert die
+8-A-Untergrenze und 6,5-A-Ladestarterkennung. Einphasiger Betrieb wurde weder getestet noch hardwareseitig
+bestaetigt. Der Mindeststromparameter stand bereits auf 6 A (dokumentierter
+Minimalwert), ZE-ready und die Chameleon-Sonderregel waren aus.
 
 ### Messung vom 2026-10-07
 
@@ -185,6 +352,8 @@ Akzeptanzkriterien:
 
 ## Absicherung nach TeeNet-Vergleich (2026-10-06)
 
+Historischer Stand; die Aenderungen vom 2026-11-04 stehen im Implementierungsstand oben.
+
 Referenz: [TeeNet 738e753, Version 1.7](https://github.com/stetastic/TeeNet/tree/738e753e6eaf7f5b8b52e274c2960ebd2ad2dcab).
 Die bestehende Kalibrierung, drei unabhaengige Strommessungen, 8-A-Grenze,
 Vorsteuerung und Kp bleiben unveraendert. Es gibt keine Phasenumschaltung,
@@ -193,7 +362,8 @@ keinen zusaetzlichen Relaispfad und keine automatische Offsetkalibrierung.
 - `components/modbus_server/xemex_control.h` berechnet alle Stellwerte.
 	`xemex_update` ist der einzige Schreiber der sechs CSMB-Stromregister.
 	Benutzergrenze, EEBus-Anteil sowie DI1/Simulation werden dort gemeinsam
-	ausgewertet. DI1 und Simulation erzwingen den gleichen Stopp wie 0 W.
+	ausgewertet. DI1 und Simulation verwenden denselben Budgetanteil wie
+	EEBus; ein Benutzerwunsch von 0 W bleibt ein Stopp.
 - Leistung und alle drei akzeptierten Strommessungen duerfen maximal 5 s alt
 	sein. Ein 1-s-Takt prueft auch ohne neue Messwerte; die Reaktionszeit ist
 	damit maximal etwa 6 s bei laufendem ESPHome-Loop. Boot, fehlende Messungen
