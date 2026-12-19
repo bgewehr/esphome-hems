@@ -1,4 +1,4 @@
 [submodule "openeebus"]
 	path = openeebus
-	url = https://github.com/bgewehr/openeebus.git
-	branch = hems
+	url = https://github.com/NIBEGroup/openeebus.git
+	branch = main

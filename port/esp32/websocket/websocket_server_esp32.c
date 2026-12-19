@@ -30,6 +30,7 @@
 #include "src/common/eebus_malloc.h"
 #include "src/ship/api/websocket_creator_interface.h"
 #include "src/ship/api/websocket_interface.h"
+#include "src/ship/websocket/native/websocket_native.h"
 
 static const char* TAG = "eebus_ws_srv";
 
@@ -40,7 +41,7 @@ static const char* TAG = "eebus_ws_srv";
 typedef struct WebsocketServerEsp32 WebsocketServerEsp32;
 
 struct WebsocketServerEsp32 {
-  WebsocketObject   obj;        /* must be first — implements WebsocketObject */
+  WebsocketNative base;
 
   WebsocketCallback callback;
   void*             callback_ctx;
@@ -188,6 +189,8 @@ struct WebsocketServerCreatorEsp32 {
 
   httpd_handle_t        server;
   int                   sockfd;
+  char                  peer_ski[41];
+  char                  peer_fingerprint[65];
 
   WebsocketObject*      created_ws;  /* set by CreatorCreateWebsocket */
 };
@@ -222,6 +225,7 @@ static WebsocketObject* CreatorCreateWebsocket(
   ws->closed               = false;
   ws->close_error          = 0;
   ws->write_mutex          = xSemaphoreCreateMutex();
+  WebsocketNativeStorePeerIdentity(&ws->base, creator->peer_ski, creator->peer_fingerprint);
 
   if (!ws->write_mutex) {
     ESP_LOGE(TAG, "Failed to create write mutex");
@@ -246,7 +250,9 @@ static const WebsocketCreatorInterface kWebsocketServerCreatorMethods = {
 
 WebsocketCreatorObject* WebsocketServerCreatorEsp32Create(
     httpd_handle_t server,
-    int            sockfd)
+  int            sockfd,
+  const char*    peer_ski,
+  const char*    peer_fingerprint)
 {
   WebsocketServerCreatorEsp32* const creator =
       (WebsocketServerCreatorEsp32*)EEBUS_MALLOC(sizeof(WebsocketServerCreatorEsp32));
@@ -259,6 +265,14 @@ WebsocketCreatorObject* WebsocketServerCreatorEsp32Create(
   creator->server     = server;
   creator->sockfd     = sockfd;
   creator->created_ws = NULL;
+  if (peer_ski != NULL) {
+    strncpy(creator->peer_ski, peer_ski, sizeof(creator->peer_ski) - 1);
+    creator->peer_ski[sizeof(creator->peer_ski) - 1] = '\0';
+  }
+  if (peer_fingerprint != NULL) {
+    strncpy(creator->peer_fingerprint, peer_fingerprint, sizeof(creator->peer_fingerprint) - 1);
+    creator->peer_fingerprint[sizeof(creator->peer_fingerprint) - 1] = '\0';
+  }
 
   return WEBSOCKET_CREATOR_OBJECT(creator);
 }

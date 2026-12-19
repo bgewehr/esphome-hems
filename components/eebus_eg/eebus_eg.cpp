@@ -50,7 +50,7 @@ extern "C" {
 #include "src/use_case/specialization/feature_info_client.h"
 }
 
-#include "port/esp32/websocket/websocket_server_esp32.h"
+#include "port/esp32/eebus_tls.h"
 
 /* ── SPINE event handler for initial exchange logging ───────────────────── */
 
@@ -368,6 +368,13 @@ static bool SR_IsWaitingForTrustAllowed(const ServiceReaderObject* o, const char
   return true;
 }
 
+static void SR_OnShipPairingAccepted(
+    ServiceReaderObject*, const char*, const char*, const char*) {}
+
+static void SR_OnShipPairingEnabled(ServiceReaderObject*, bool) {}
+
+static void SR_OnPeerConnected(ServiceReaderObject*, const ShipPeerIdentity*) {}
+
 static const ServiceReaderInterface kServiceReaderMethods = {
   .destruct                   = SR_Destruct,
   .on_remote_ski_connected    = SR_OnRemoteSkiConnected,
@@ -376,6 +383,9 @@ static const ServiceReaderInterface kServiceReaderMethods = {
   .on_ship_id_update          = SR_OnShipIdUpdate,
   .on_ship_state_update       = SR_OnShipStateUpdate,
   .is_waiting_for_trust_allowed = SR_IsWaitingForTrustAllowed,
+  .on_ship_pairing_accepted   = SR_OnShipPairingAccepted,
+  .on_ship_pairing_enabled    = SR_OnShipPairingEnabled,
+  .on_peer_connected          = SR_OnPeerConnected,
 };
 
 }  // extern "C"
@@ -395,6 +405,11 @@ bool EebusEgComponent::ski_paired_elsewhere(const EebusEgComponent* self, const 
 }
 
 void EebusEgComponent::setup() {
+  if (!ensure_eebus_tls_rng()) {
+    ESP_LOGE(TAG, "Failed to initialize SHIP TLS RNG");
+    mark_failed();
+    return;
+  }
   instances_.push_back(this);
   ESP_LOGI(TAG, "Setting up EEBus %s", instance_name_.c_str());
 
@@ -446,19 +461,8 @@ void EebusEgComponent::setup() {
       free(sha1);
     }
     if (s_first_cert_sha1_set && memcmp(cert_sha1, s_first_cert_sha1, 20) == 0) {
-      /* Duplicate cert — erase cert AND paired remote SKI from NVS so next boot
-       * generates a unique identity.  The remote SKI must also be cleared because
-       * it was established while this instance shared another instance's identity;
-       * keeping it would let the old remote device re-connect to the new identity. */
-      ESP_LOGW(TAG, "%s: cert identical to another instance — cleared for next boot",
-               instance_name_.c_str());
+      ESP_LOGE(TAG, "%s duplicate certificate", instance_name_.c_str());
       free(cert); free(key);
-      nvs_handle_t h_er;
-      if (nvs_open(nvs_ns_.c_str(), NVS_READWRITE, &h_er) == ESP_OK) {
-        nvs_erase_key(h_er, NVS_KEY_CERT); nvs_erase_key(h_er, NVS_KEY_KEY);
-        nvs_erase_key(h_er, NVS_KEY_SKI);
-        nvs_commit(h_er); nvs_close(h_er);
-      }
       mark_failed(); return;
     } else if (!s_first_cert_sha1_set) {
       memcpy(s_first_cert_sha1, cert_sha1, 20);
@@ -467,21 +471,9 @@ void EebusEgComponent::setup() {
   }
 
   if (!start_eebus_service_(cert, cl, key, kl)) {
-    /* Self-healing: cert may be invalid (e.g. old firmware generated cert without
-     * proper SKI extension).  Erase and regenerate once. */
-    ESP_LOGW(TAG, "%s: cert rejected by TLS — regenerating", instance_name_.c_str());
-    free(cert); free(key); cert = nullptr; key = nullptr; cl = kl = 0;
-    nvs_handle_t h_er;
-    if (nvs_open(nvs_ns_.c_str(), NVS_READWRITE, &h_er) == ESP_OK) {
-      nvs_erase_key(h_er, NVS_KEY_CERT); nvs_erase_key(h_er, NVS_KEY_KEY);
-      nvs_commit(h_er); nvs_close(h_er);
-    }
-    if (!load_or_generate_cert_(&cert, &cl, &key, &kl) ||
-        !start_eebus_service_(cert, cl, key, kl)) {
-      ESP_LOGE(TAG, "%s: service start failed after cert regeneration", instance_name_.c_str());
-      free(cert); free(key);
-      mark_failed(); return;
-    }
+    ESP_LOGE(TAG, "%s service start failed", instance_name_.c_str());
+    free(cert); free(key);
+    mark_failed(); return;
   }
 
   free(cert); free(key);
@@ -1402,9 +1394,6 @@ bool EebusEgComponent::start_eebus_service_(
   SERVICE_READER_INTERFACE(&service_reader_) = &kServiceReaderMethods;
   service_reader_.self = this;
 
-  /* Role "auto" (kShipRoleAuto): HEMS can both initiate outbound and accept inbound.
-   * Simultaneous-connect races are resolved by SKI tie-breaking in ship_node.c,
-   * matching the ship-go v0.6.0 keepThisConnection approach. */
   service_ = EebusServiceCreate(cfg, "auto", tls_cert,
                                  SERVICE_READER_OBJECT(&service_reader_));
   EebusServiceConfigDelete(cfg);

@@ -54,7 +54,9 @@ extern "C" {
  */
 WebsocketCreatorObject* WebsocketServerCreatorEsp32Create(
     httpd_handle_t server,
-    int            sockfd);
+    int            sockfd,
+    const char*    peer_ski,
+    const char*    peer_fingerprint);
 
 /**
  * @brief Retrieve the WebsocketObject created by the last

@@ -92,10 +92,8 @@ def _generate_unity_build(component_dir, repo_root):
 
     Include paths are relative to the -I search roots:
       -I repo_root/openeebus/  ->  #include "src/common/foo.c"
-      -I repo_root/            ->  #include "port/esp32/websocket/bar.c"
     """
     openeebus_src = os.path.join(repo_root, "openeebus", "src")
-    port_ws       = os.path.join(repo_root, "port", "esp32", "websocket")
 
     EXCLUDE = {
         "debug.c",                  # libwebsockets → replaced inline (see below)
@@ -103,21 +101,25 @@ def _generate_unity_build(component_dir, repo_root):
         "eebus_mutex.c",            # pthread       → _freertos.c used
         "eebus_thread.c",           # pthread       → _freertos.c used
         "eebus_queue.c",            # pthread       → _freertos.c used
-        "websocket.c",              # libwebsockets → port/esp32/ replaces all
-        "websocket_client.c",
-        "websocket_server.c",
-        "websocket_creator.c",
-        "websocket_server_creator.c",
-        "websocket_client_creator.c",
-        "websocket_debug.c",
+        "ship_mdns.c",              # abstraction used only by optional lwIP backend
+        "http_server_native.c",
+        "websocket_server_native.c",
+        "websocket_server_creator_native.c",
     }
     EXCLUDE_PATTERNS = (
         "eebus_timer_linux", "eebus_timer_windows", "eebus_timer_apple",
-        "http_server", "openssl_util", "applink", "_avahi", "_bonjour", "eebus_cli",
+        "eebus_socket_posix", "eebus_socket_winsock",
+        "ship_mdns_impl_lwip", "mdns_dns_",
+        "openssl_util", "applink", "_avahi", "_bonjour", "eebus_cli",
     )
 
-    def should_exclude(fname):
-        return fname in EXCLUDE or any(p in fname for p in EXCLUDE_PATTERNS)
+    def should_exclude(root, fname):
+        normalized_root = os.path.relpath(root, openeebus_src).replace("\\", "/")
+        return (
+            normalized_root in ("ship/websocket/lws", "ship/websocket/native/tls/openssl")
+            or fname in EXCLUDE
+            or any(p in fname for p in EXCLUDE_PATTERNS)
+        )
 
     # Remove previously generated wrapper files (prefix oe__)
     for f in os.listdir(component_dir):
@@ -152,7 +154,7 @@ def _generate_unity_build(component_dir, repo_root):
     # One wrapper per openeebus C source
     for root, _, files in os.walk(openeebus_src):
         for fname in sorted(files):
-            if not fname.endswith(".c") or should_exclude(fname):
+            if not fname.endswith(".c") or should_exclude(root, fname):
                 continue
             src_path = os.path.join(root, fname)
             rel = os.path.relpath(src_path, os.path.join(repo_root, "openeebus")).replace("\\", "/")
@@ -168,22 +170,12 @@ def _generate_unity_build(component_dir, repo_root):
                 )
             written.append(safe_name)
 
-    # One wrapper per ESP32 port source
-    for fname in sorted(os.listdir(port_ws)):
-        if not fname.endswith(".c"):
-            continue
+    for fname in ("http_server_esp32.c", "websocket_server_esp32.c"):
         rel = f"port/esp32/websocket/{fname}"
         safe_name = "oe__" + rel.replace("/", "__").replace(".", "_") + ".c"
-        wrapper = os.path.join(component_dir, safe_name)
-        with open(wrapper, "w", encoding="utf-8") as fh:
-            fh.write(
-                f"// openeebus ESP32 port wrapper: {fname}\n"
-                "#define EEBUS_PLATFORM_FREERTOS 1\n"
-                "#define EEBUS_PLATFORM_ESP32    1\n"
-                f'#include "{rel}"\n'
-            )
+        with open(os.path.join(component_dir, safe_name), "w", encoding="utf-8") as wrapper:
+            wrapper.write(f'#include "{rel}"\n')
         written.append(safe_name)
-
     return written
 
 
@@ -201,36 +193,16 @@ async def to_code(config):
     for path in (repo_root, os.path.join(repo_root, "openeebus")):
         cg.add_build_flag("-I" + path.replace("\\", "/"))
 
-    # cJSON is included as <cjson/cJSON.h>. ESP-IDF ships it at
-    # components/json/cJSON/ — add the parent so the include resolves.
-    import glob as _glob
-    idf_cjson = _glob.glob(os.path.join(
-        os.path.expanduser("~"), ".platformio", "packages", "framework-espidf*",
-        "components", "json", "cJSON",
-    ))
-    if idf_cjson:
-        cg.add_build_flag("-I" + os.path.dirname(idf_cjson[0]).replace("\\", "/"))
-
-    # esp_websocket_client is required by the port/esp32 WebSocket client layer
-    # (used by eebus_eg for outbound SHIP connections to remote CS devices).
-    # In ESP-IDF 5.x it is a managed component — declare it so the IDF
-    # Component Manager downloads and includes it in the build.
-    from esphome.components.esp32 import (
-        add_idf_component,
-        add_idf_sdkconfig_option,
-        include_builtin_idf_component,
-    )
-    add_idf_component(name="espressif/esp_websocket_client", ref="1.3.0")
-
-    # The port/esp32 WebSocket server layer uses the ESP-IDF HTTP server's
-    # built-in WebSocket support (httpd_ws_frame_t, httpd_ws_send_frame, etc.).
-    # Enable it in sdkconfig so the relevant struct fields and APIs are compiled in.
-    add_idf_sdkconfig_option("CONFIG_HTTPD_WS_SUPPORT", True)
-
-    # The SHIP server uses TLS (httpd_ssl_config_t, httpd_ssl_start) which lives
-    # in esp_https_server — excluded by ESPHome by default.
+    cg.add_build_flag(r'-DMBEDTLS_CONFIG_FILE=\"mbedtls/esp_config.h\"')
+    cg.add_build_flag("-DEEBUS_NATIVE_SOCKET_LWIP=1")
+    cg.add_build_flag("-DEEBUS_NATIVE_WS_CLIENT_STACK_SIZE=12288")
+    cg.add_build_flag("-DEEBUS_SHIP_NODE_STACK_SIZE=6144")
+    from esphome.components.esp32 import add_idf_sdkconfig_option, include_builtin_idf_component
     include_builtin_idf_component("esp_https_server")
     add_idf_sdkconfig_option("CONFIG_ESP_HTTPS_SERVER_ENABLE", True)
+    add_idf_sdkconfig_option("CONFIG_HTTPD_WS_SUPPORT", True)
+    add_idf_sdkconfig_option("CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES", True)
+    add_idf_sdkconfig_option("CONFIG_MDNS_MULTIPLE_INSTANCE", True)
 
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)

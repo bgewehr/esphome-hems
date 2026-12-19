@@ -29,7 +29,7 @@ extern "C" {
 #include "src/use_case/actor/cs/lpc/cs_lpc.h"
 }
 
-#include "port/esp32/websocket/websocket_server_esp32.h"
+#include "port/esp32/eebus_tls.h"
 
 static void lpc_spine_event_handler(const EventPayload* payload, void* ctx) {
   auto* self = static_cast<esphome::eebus_cs::EebusCsComponent*>(ctx);
@@ -116,6 +116,13 @@ static bool LpcSR_IsWaitingForTrustAllowed(
   return reinterpret_cast<const LpcServiceReader*>(o)->self->is_waiting_for_trust_allowed(ski);
 }
 
+static void LpcSR_OnShipPairingAccepted(
+    ServiceReaderObject*, const char*, const char*, const char*) {}
+
+static void LpcSR_OnShipPairingEnabled(ServiceReaderObject*, bool) {}
+
+static void LpcSR_OnPeerConnected(ServiceReaderObject*, const ShipPeerIdentity*) {}
+
 static const ServiceReaderInterface kServiceReaderMethods = {
   .destruct                     = LpcSR_Destruct,
   .on_remote_ski_connected      = LpcSR_OnRemoteSkiConnected,
@@ -124,6 +131,9 @@ static const ServiceReaderInterface kServiceReaderMethods = {
   .on_ship_id_update            = LpcSR_OnShipIdUpdate,
   .on_ship_state_update         = LpcSR_OnShipStateUpdate,
   .is_waiting_for_trust_allowed = LpcSR_IsWaitingForTrustAllowed,
+  .on_ship_pairing_accepted     = LpcSR_OnShipPairingAccepted,
+  .on_ship_pairing_enabled      = LpcSR_OnShipPairingEnabled,
+  .on_peer_connected            = LpcSR_OnPeerConnected,
 };
 
 }  // extern "C"
@@ -133,7 +143,11 @@ static const ServiceReaderInterface kServiceReaderMethods = {
  * ====================================================================== */
 
 void EebusCsComponent::setup() {
-  ESP_LOGI(TAG, "Setting up EEBus LPC (§14a EnWG CS role)");
+  if (!ensure_eebus_tls_rng()) {
+    ESP_LOGE(TAG, "Failed to initialize SHIP TLS RNG");
+    mark_failed();
+    return;
+  }
 
   uint8_t* cert = nullptr; size_t cert_len = 0;
   uint8_t* key  = nullptr; size_t key_len  = 0;

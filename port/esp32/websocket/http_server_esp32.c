@@ -70,6 +70,8 @@ struct HttpServerEsp32 {
   void*                       conn_establish_ctx;
 
   httpd_handle_t              server;
+  char                        peer_ski[41];
+  char                        peer_fingerprint[65];
 };
 
 #define HTTP_SRV(obj) ((HttpServerEsp32*)(obj))
@@ -77,11 +79,14 @@ struct HttpServerEsp32 {
 static void       Destruct(HttpServerObject* self);
 static EebusError Start(HttpServerObject* self);
 static void       Stop(HttpServerObject* self);
+static bool       GetPeerFingerprint(
+  const HttpServerObject* self, const char* ski, char* buf, size_t buf_size);
 
 static const HttpServerInterface kHttpServerMethods = {
-    .destruct = Destruct,
-    .start    = Start,
-    .stop     = Stop,
+  .destruct             = Destruct,
+  .start                = Start,
+  .stop                 = Stop,
+  .get_peer_fingerprint = GetPeerFingerprint,
 };
 
 /* -------------------------------------------------------------------------
@@ -101,9 +106,14 @@ typedef struct {
  *
  * MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is hardcoded in ESP-IDF's mbedtls_config.h,
  * so mbedtls_ssl_get_peer_cert() is always available after the handshake. */
-static const char* ExtractSkiFromPeerCert(httpd_handle_t server, int sockfd,
-                                          char* ski_out, size_t ski_out_sz) {
-  if (ski_out_sz < 41) return NULL;
+static const char* ExtractIdentityFromPeerCert(
+    httpd_handle_t server,
+    int sockfd,
+    char* ski_out,
+    size_t ski_out_sz,
+    char* fingerprint_out,
+    size_t fingerprint_out_sz) {
+  if ((ski_out_sz < 41) || (fingerprint_out_sz < 65)) return NULL;
 
   ship_ssl_transport_ctx_t* tctx =
       (ship_ssl_transport_ctx_t*)httpd_sess_get_transport_ctx(server, sockfd);
@@ -141,7 +151,31 @@ static const char* ExtractSkiFromPeerCert(httpd_handle_t server, int sockfd,
   strncpy(ski_out, ski, ski_out_sz - 1);
   ski_out[ski_out_sz - 1] = '\0';
   EEBUS_FREE((void*)ski);
+
+  const char* fingerprint = TlsCertificateCalcFingerprintSha256(peer_cert->raw.p, peer_cert->raw.len);
+  if (fingerprint != NULL) {
+    strncpy(fingerprint_out, fingerprint, fingerprint_out_sz - 1);
+    fingerprint_out[fingerprint_out_sz - 1] = '\0';
+    EEBUS_FREE((void*)fingerprint);
+  }
   return ski_out;
+}
+
+static bool GetPeerFingerprint(
+    const HttpServerObject* self, const char* ski, char* buf, size_t buf_size) {
+  const HttpServerEsp32* const srv = (const HttpServerEsp32*)self;
+  if ((ski == NULL) || (buf == NULL) || (srv->peer_ski[0] == '\0')
+      || (srv->peer_fingerprint[0] == '\0') || (strcmp(ski, srv->peer_ski) != 0)) {
+    return false;
+  }
+
+  const size_t fingerprint_len = strlen(srv->peer_fingerprint);
+  if (buf_size <= fingerprint_len) {
+    return false;
+  }
+
+  memcpy(buf, srv->peer_fingerprint, fingerprint_len + 1);
+  return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -168,25 +202,30 @@ static esp_err_t ShipWsHandler(httpd_req_t* req) {
 
     int sockfd = httpd_req_to_sockfd(req);
 
-    char peer_ski_buf[41] = {0};
-    const char* peer_ski = "unknown";
+    const char* peer_ski = NULL;
+    srv->peer_ski[0] = '\0';
+    srv->peer_fingerprint[0] = '\0';
     {
-      const char* s = ExtractSkiFromPeerCert(req->handle, sockfd,
-                                             peer_ski_buf, sizeof(peer_ski_buf));
+      const char* s = ExtractIdentityFromPeerCert(
+          req->handle,
+          sockfd,
+          srv->peer_ski,
+          sizeof(srv->peer_ski),
+          srv->peer_fingerprint,
+          sizeof(srv->peer_fingerprint));
       if (s) {
-        peer_ski = peer_ski_buf;
+        peer_ski = srv->peer_ski;
         ESP_LOGW(TAG, "Peer SKI: %s (fd=%d)", peer_ski, sockfd);
       }
-      /* Detailed error already logged inside ExtractSkiFromPeerCert */
     }
 
-    if (!srv->conn_establish_cb) {
+    if (!peer_ski || !srv->peer_fingerprint[0] || !srv->conn_establish_cb) {
       return ESP_FAIL;
     }
 
     /* Create a server-side WebSocket creator wrapping this connection */
     WebsocketCreatorObject* creator =
-        WebsocketServerCreatorEsp32Create(srv->server, sockfd);
+      WebsocketServerCreatorEsp32Create(srv->server, sockfd, peer_ski, srv->peer_fingerprint);
     if (!creator) {
       ESP_LOGE(TAG, "WebsocketServerCreatorEsp32Create failed");
       return ESP_FAIL;
@@ -198,6 +237,7 @@ static esp_err_t ShipWsHandler(httpd_req_t* req) {
      * handshake, so no earlier HandshakeStarted event is available). */
     int cb_ret = srv->conn_establish_cb(
         kWebsocketServerEventEstablished, peer_ski, creator, srv->conn_establish_ctx);
+    srv->peer_fingerprint[0] = '\0';
 
     if (cb_ret == 0) {
       /* Store the created WebsocketObject* as session context so subsequent
@@ -243,14 +283,6 @@ static esp_err_t ShipWsHandler(httpd_req_t* req) {
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "httpd_ws_recv_frame probe failed: %d", ret);
     return ret;
-  }
-
-  /* Close frame */
-  if (frame.type == HTTPD_WS_TYPE_CLOSE) {
-    ESP_LOGD(TAG, "SHIP WS close frame received");
-    req->sess_ctx = NULL;   /* prevent double-notify via free_ctx */
-    WebsocketServerEsp32NotifyClose(ws);
-    return ESP_OK;
   }
 
   if (frame.len == 0) {
@@ -322,7 +354,7 @@ static EebusError Start(HttpServerObject* self) {
       .handler                  = ShipWsHandler,
       .user_ctx                 = srv,
       .is_websocket             = true,
-      .handle_ws_control_frames = true,  /* deliver close frames to handler */
+      .handle_ws_control_frames = false,
       .supported_subprotocol    = "ship",
   };
 
@@ -356,7 +388,7 @@ static void Destruct(HttpServerObject* self) {
  * ---------------------------------------------------------------------- */
 
 HttpServerObject* HttpServerCreate(
-    int                         port,
+    uint16_t                    port,
     const TlsCertificateObject* tls_cert,
     WebsocketServerCallbackType conn_establish_cb,
     void*                       conn_establish_ctx)
