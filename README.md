@@ -287,11 +287,17 @@ icons receive a semantic local icon or a fallback matching the entity domain.
 The original entity names, IDs, HA icon metadata and API action URLs remain
 unchanged. The script changes rendered name cells and local icons, not the
 entity objects used by ESPHome or Home Assistant.
+The local table hides five low-level diagnostic sensors: `Battery Budget
+Reservation`, `Battery Priority Charge Target`, `Battery Priority OutWRte`,
+`EV Solar Support`, and `Storage Revert Time`. Their API/HA entities remain
+available. Effective EV power, charging interruptions, storage writer status,
+meter/request/response ages and CRC errors remain visible for operational
+diagnosis.
 An unexpected upstream header format fails the build instead of silently
 omitting the correction. Recheck this integration when upgrading ESPHome.
 
 Run `node tests/web_log_format_test.cjs` for formatting, local name/icon,
-API identity and repeat-update regression tests.
+diagnostic visibility, API identity and repeat-update regression tests.
 Append the generated source directory (for example `C:/temp/esphome-hems/src`)
 to also verify the embedded page and JavaScript resource after a build.
 Changes take effect after updating the firmware; injecting the script into an

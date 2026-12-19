@@ -5,7 +5,7 @@ web_server:
   sorting_groups:
     - id: sg_dido
       name: "DI/DO"
-      sorting_weight: 5
+      sorting_weight: 9.5
 
 # I²C bus for the onboard TCA9554 relay expander
 i2c:
