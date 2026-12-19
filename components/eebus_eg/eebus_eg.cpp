@@ -576,6 +576,13 @@ void EebusEgComponent::loop() {
     }
   }
 
+  if (connected_ && have_remote_entity_ && failsafe_precheck_pending_ &&
+      (int32_t)(now - failsafe_retry_ms_) >= 0) {
+    failsafe_precheck_pending_ = false;
+    failsafe_read_requested_ = true;
+    failsafe_retry_ms_ = now + 5000;
+  }
+
   if (connected_ && have_remote_entity_ && failsafe_read_requested_.exchange(false)) {
     failsafe_read_ready_ = 0;
     const EebusError power_err = EgLpcReadFailsafeConsumptionActivePowerLimit(
@@ -1191,8 +1198,11 @@ void EebusEgComponent::on_entity_connect(const EntityAddressType* addr) {
     remote_spine_addr_  = addr->device ? addr->device : "";
   }
   pairing_state_      = "Verbunden";
-  failsafe_set_       = false;   /* loop() will retry until DeviceConfiguration data is available */
-  failsafe_retry_ms_  = 0;
+  failsafe_set_ = false;
+  failsafe_read_ready_ = 0;
+  failsafe_read_requested_ = false;
+  failsafe_precheck_pending_ = true;
+  failsafe_retry_ms_ = connected_since_ms_ + 5000;
   uc_dump_at_ms_      = millis() + 5000;
   publish_supported_use_cases_();
 

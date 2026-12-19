@@ -89,12 +89,14 @@ class EebusEgComponent : public Component {
   /* Runtime update from UI — re-triggers failsafe negotiation with new value */
   void update_failsafe_limit_w(float w) {
     failsafe_limit_w_   = w;
+    failsafe_precheck_pending_ = false;
     failsafe_set_       = false;
     failsafe_retry_ms_  = 0;
     failsafe_read_ready_ = 0;
   }
   void update_failsafe_duration_s(uint32_t s) {
     failsafe_duration_s_ = s;
+    failsafe_precheck_pending_ = false;
     failsafe_set_        = false;
     failsafe_retry_ms_   = 0;
     failsafe_read_ready_ = 0;
@@ -256,6 +258,7 @@ class EebusEgComponent : public Component {
   bool        time_synced_        {false};
   bool        service_started_    {false};
   bool        failsafe_set_       {false};
+  bool        failsafe_precheck_pending_ {false};
   uint32_t    failsafe_retry_ms_  {0};
   std::atomic<bool> failsafe_read_requested_{false};
   std::atomic<uint8_t> failsafe_read_ready_{0};

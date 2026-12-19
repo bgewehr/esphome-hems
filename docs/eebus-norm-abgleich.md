@@ -91,9 +91,17 @@ gesamten SHIP/SPINE-Nachrichtensequenz oder einer echten Steuerbox.
   Gesamt-CS-Wert je EG; das ist nicht der Nachweis einer korrekten
   aggregierten Budgetverteilung. Kein vorsorgliches Freigeben vor einem
   weiterhin erforderlichen Limit (IG Abschnitt 2.13, S. 16).
-- EG-Failsafe-Schreiben werden bislang anhand des lokalen API-Erfolgs
-  als konfiguriert markiert. ACK/NACK und anschliessender Ressourcenwert
-  muessen fuer einen belastbaren Konfigurationsnachweis korreliert werden.
+- Der EG liest nach dem Verbindungsaufbau zuerst Failsafe-Leistung und
+  Mindestdauer. Stimmen beide Werte mit der Konfiguration ueberein, entfaellt
+  das Schreiben. Bei fehlender oder abweichender Rueckmeldung greift der
+  Schreibversuch nach dem naechsten 5-s-Intervall. Ein lokaler API-Erfolg
+  allein bestaetigt die Konfiguration nicht. Eine passende Ruecklesung
+  bestaetigt den Zustand, nicht die Annahme eines abgelehnten Schreibens.
+  Hardwaretest 19.12.2026 (ESP32-S3, Bosch K40RF): EG1 bestaetigte nach
+  dem Verbindungsaufbau 4200 W / 7200 s ohne Failsafe-Schreibversuch.
+  Die anschliessende 10-Minuten-Messung zeigte 119 MPC-Werte und keinen
+  Verbindungsabbruch. Geaenderte Sollwerte und der physische Failsafe-Fall
+  waren nicht Teil dieses Tests.
 - Physischer Zustand und publizierte LoadControl-Ressource sind bei
   Dauerablauf/Failsafe-Umschaltung noch zusammen zu testen. Ein lokal
   freigegebenes Relais allein beweist keine richtige Read/Notify-Antwort.
